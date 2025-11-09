@@ -1,0 +1,49 @@
+# Dependencies
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Environment variables
+.env
+.env.local
+.env.production
+.env.test
+
+# Build outputs
+dist/
+build/
+
+# Logs
+*.log
+logs/
+data/*.log
+
+# Runtime files
+*.pid
+*.seed
+*.pid.lock
+
+# Database
+data/*.db
+data/*.sqlite
+data/*.db-journal
+
+# Temporary files
+.tmp/
+temp/
+.cache/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Discord Bot specific
+.token
+config.json

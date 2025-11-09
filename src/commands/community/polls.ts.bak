@@ -1,0 +1,416 @@
+import { SlashCommandBuilder, CommandInteraction, EmbedBuilder, ButtonBuilder, ActionRowBuilder, ButtonStyle, StringSelectMenuBuilder } from 'discord.js';
+import { CommunityService } from '../../services/communityService';
+
+const communityService = new CommunityService();
+
+export default {
+  data: new SlashCommandBuilder()
+    .setName('poll')
+    .setDescription('Create and manage community polls')
+    .addSubcommand(subcommand =>
+      subcommand
+        .setName('create')
+        .setDescription('Create a new poll')
+        .addStringOption(option =>
+          option.setName('question')
+            .setDescription('Poll question')
+            .setRequired(true)
+            .setMaxLength(200)
+        )
+        .addStringOption(option =>
+          option.setName('options')
+            .setDescription('Poll options separated by semicolons (;)')
+            .setRequired(true)
+            .setMaxLength(500)
+        )
+        .addStringOption(option =>
+          option.setName('duration')
+            .setDescription('Poll duration')
+            .addChoices(
+              { name: '1 Hour', value: '1h' },
+              { name: '6 Hours', value: '6h' },
+              { name: '12 Hours', value: '12h' },
+              { name: '1 Day', value: '1d' },
+              { name: '3 Days', value: '3d' },
+              { name: '1 Week', value: '1w' },
+              { name: '2 Weeks', value: '2w' }
+            )
+            .setRequired(false)
+        )
+        .addBooleanOption(option =>
+          option.setName('anonymous')
+            .setDescription('Make votes anonymous (default: false)')
+            .setRequired(false)
+        )
+        .addBooleanOption(option =>
+          option.setName('multiple_choice')
+            .setDescription('Allow multiple selections (default: false)')
+            .setRequired(false)
+        )
+    )
+    .addSubcommand(subcommand =>
+      subcommand
+        .setName('results')
+        .setDescription('View poll results')
+        .addStringOption(option =>
+          option.setName('poll_id')
+            .setDescription('Poll ID to view results')
+            .setRequired(true)
+        )
+    )
+    .addSubcommand(subcommand =>
+      subcommand
+        .setName('close')
+        .setDescription('Close a poll early (creator or admin only)')
+        .addStringOption(option =>
+          option.setName('poll_id')
+            .setDescription('Poll ID to close')
+            .setRequired(true)
+        )
+    )
+    .addSubcommand(subcommand =>
+      subcommand
+        .setName('list')
+        .setDescription('List active polls')
+    ),
+
+  async execute(interaction: CommandInteraction) {
+    if (!interaction.guild) {
+      await interaction.reply({
+        content: '❌ This command can only be used in a server.',
+        ephemeral: true
+      });
+      return;
+    }
+
+    const subcommand = interaction.options.getSubcommand();
+    
+    try {
+      switch (subcommand) {
+        case 'create':
+          await this.handleCreate(interaction);
+          break;
+        case 'results':
+          await this.handleResults(interaction);
+          break;
+        case 'close':
+          await this.handleClose(interaction);
+          break;
+        case 'list':
+          await this.handleList(interaction);
+          break;
+      }
+    } catch (error) {
+      await interaction.reply({
+        content: '❌ Error managing polls. Please try again later.',
+        ephemeral: true
+      });
+    }
+  },
+
+  async handleCreate(interaction: CommandInteraction) {
+    const question = interaction.options.get('question', true).value as string;
+    const optionsString = interaction.options.get('options', true).value as string;
+    const duration = interaction.options.get('duration')?.value as string || '1d';
+    const anonymous = interaction.options.get('anonymous')?.value as boolean || false;
+    const multipleChoice = interaction.options.get('multiple_choice')?.value as boolean || false;
+
+    // Parse options
+    const options = optionsString.split(';').map(opt => opt.trim()).filter(opt => opt.length > 0);
+    
+    if (options.length < 2) {
+      await interaction.reply({
+        content: '❌ Please provide at least 2 options separated by semicolons (;).',
+        ephemeral: true
+      });
+      return;
+    }
+
+    if (options.length > 10) {
+      await interaction.reply({
+        content: '❌ Maximum 10 options allowed.',
+        ephemeral: true
+      });
+      return;
+    }
+
+    // Calculate end time
+    const durationMs = this.parseDuration(duration);
+    const endTime = new Date(Date.now() + durationMs);
+
+    await interaction.deferReply();
+
+    try {
+      const poll = await communityService.createPoll({
+        question,
+        options,
+        endTime,
+        anonymous,
+        multipleChoice,
+        creatorId: interaction.user.id,
+        guildId: interaction.guild!.id,
+        channelId: interaction.channel!.id
+      });
+
+      const embed = this.createPollEmbed(poll, true);
+      const components = this.createPollComponents(poll);
+
+      await interaction.editReply({ embeds: [embed], components });
+    } catch (error) {
+      await interaction.editReply('❌ Failed to create poll. Please try again later.');
+    }
+  },
+
+  async handleResults(interaction: CommandInteraction) {
+    const pollId = interaction.options.get('poll_id', true).value as string;
+    
+    await interaction.deferReply();
+
+    try {
+      const poll = await communityService.getPoll(pollId);
+      
+      if (!poll) {
+        await interaction.editReply('❌ Poll not found. Please check the poll ID.');
+        return;
+      }
+
+      const embed = this.createResultsEmbed(poll);
+      await interaction.editReply({ embeds: [embed] });
+    } catch (error) {
+      await interaction.editReply('❌ Failed to fetch poll results. Please try again later.');
+    }
+  },
+
+  async handleClose(interaction: CommandInteraction) {
+    const pollId = interaction.options.get('poll_id', true).value as string;
+    
+    await interaction.deferReply({ ephemeral: true });
+
+    try {
+      const result = await communityService.closePoll(pollId, interaction.user.id);
+      
+      if (result.success) {
+        await interaction.editReply({
+          content: `✅ Poll "${result.poll.question}" has been closed successfully.`
+        });
+      } else {
+        await interaction.editReply({
+          content: `❌ ${result.error}`
+        });
+      }
+    } catch (error) {
+      await interaction.editReply('❌ Failed to close poll. Please try again later.');
+    }
+  },
+
+  async handleList(interaction: CommandInteraction) {
+    await interaction.deferReply();
+
+    try {
+      const polls = await communityService.getActivePolls(interaction.guild!.id);
+      
+      if (polls.length === 0) {
+        await interaction.editReply('📊 No active polls found.');
+        return;
+      }
+
+      const embed = new EmbedBuilder()
+        .setColor(0x8b5cf6)
+        .setTitle('📊 Active Community Polls')
+        .setDescription(`There are ${polls.length} active polls`)
+        .setTimestamp();
+
+      polls.slice(0, 10).forEach(poll => {
+        const totalVotes = poll.votes.reduce((sum, count) => sum + count, 0);
+        const timeLeft = poll.endTime.getTime() - Date.now();
+        const timeLeftText = timeLeft > 0 
+          ? `<t:${Math.floor(poll.endTime.getTime() / 1000)}:R>`
+          : 'Ended';
+
+        embed.addFields({
+          name: `📋 ${poll.question}`,
+          value: [
+            `**Options:** ${poll.options.length}`,
+            `**Total Votes:** ${totalVotes}`,
+            `**Ends:** ${timeLeftText}`,
+            `**ID:** \`${poll.id}\``,
+            `**Type:** ${poll.multipleChoice ? 'Multiple Choice' : 'Single Choice'}${poll.anonymous ? ' • Anonymous' : ''}`
+          ].join('\n'),
+          inline: false
+        });
+      });
+
+      await interaction.editReply({ embeds: [embed] });
+    } catch (error) {
+      await interaction.editReply('❌ Failed to fetch active polls. Please try again later.');
+    }
+  },
+
+  parseDuration(duration: string): number {
+    const durations: Record<string, number> = {
+      '1h': 60 * 60 * 1000,
+      '6h': 6 * 60 * 60 * 1000,
+      '12h': 12 * 60 * 60 * 1000,
+      '1d': 24 * 60 * 60 * 1000,
+      '3d': 3 * 24 * 60 * 60 * 1000,
+      '1w': 7 * 24 * 60 * 60 * 1000,
+      '2w': 14 * 24 * 60 * 60 * 1000
+    };
+    return durations[duration] || durations['1d'];
+  },
+
+  createPollEmbed(poll: any, isNew: boolean = false): EmbedBuilder {
+    const totalVotes = poll.votes.reduce((sum: number, count: number) => sum + count, 0);
+    const isActive = poll.endTime > new Date();
+
+    const embed = new EmbedBuilder()
+      .setColor(isActive ? 0x10b981 : 0x6b7280)
+      .setTitle(`📊 ${poll.question}`)
+      .setTimestamp(poll.createdAt);
+
+    if (isNew) {
+      embed.setDescription('✅ Poll created successfully! Use the buttons below to vote.');
+    } else {
+      embed.setDescription(`Poll ${isActive ? 'ends' : 'ended'} <t:${Math.floor(poll.endTime.getTime() / 1000)}:R>`);
+    }
+
+    // Add voting options with current results
+    poll.options.forEach((option: string, index: number) => {
+      const votes = poll.votes[index] || 0;
+      const percentage = totalVotes > 0 ? Math.round((votes / totalVotes) * 100) : 0;
+      const progressBar = this.createProgressBar(percentage);
+
+      embed.addFields({
+        name: `${this.getOptionEmoji(index)} ${option}`,
+        value: `${progressBar} ${votes} votes (${percentage}%)`,
+        inline: false
+      });
+    });
+
+    embed.addFields(
+      { name: '📊 Total Votes', value: totalVotes.toString(), inline: true },
+      { name: '🎯 Type', value: poll.multipleChoice ? 'Multiple Choice' : 'Single Choice', inline: true },
+      { name: '👤 Privacy', value: poll.anonymous ? 'Anonymous' : 'Public', inline: true },
+      { name: '🆔 Poll ID', value: `\`${poll.id}\``, inline: true }
+    );
+
+    if (!isActive) {
+      embed.setFooter({ text: '🔒 This poll has ended' });
+    }
+
+    return embed;
+  },
+
+  createResultsEmbed(poll: any): EmbedBuilder {
+    const totalVotes = poll.votes.reduce((sum: number, count: number) => sum + count, 0);
+    const winningIndex = poll.votes.indexOf(Math.max(...poll.votes));
+
+    const embed = new EmbedBuilder()
+      .setColor(0x7c3aed)
+      .setTitle(`📊 Poll Results: ${poll.question}`)
+      .setDescription(`Final results • Total votes: ${totalVotes}`)
+      .setTimestamp();
+
+    // Sort options by vote count for results
+    const sortedResults = poll.options
+      .map((option: string, index: number) => ({
+        option,
+        votes: poll.votes[index],
+        index,
+        percentage: totalVotes > 0 ? Math.round((poll.votes[index] / totalVotes) * 100) : 0
+      }))
+      .sort((a: any, b: any) => b.votes - a.votes);
+
+    sortedResults.forEach((result: any, position: number) => {
+      const medal = position === 0 ? '🏆' : position === 1 ? '🥈' : position === 2 ? '🥉' : '📊';
+      const progressBar = this.createProgressBar(result.percentage);
+      
+      embed.addFields({
+        name: `${medal} ${result.option}`,
+        value: `${progressBar} ${result.votes} votes (${result.percentage}%)`,
+        inline: false
+      });
+    });
+
+    embed.addFields(
+      { name: '🏆 Winner', value: poll.options[winningIndex], inline: true },
+      { name: '📅 Duration', value: `<t:${Math.floor(poll.createdAt.getTime() / 1000)}:d> - <t:${Math.floor(poll.endTime.getTime() / 1000)}:d>`, inline: true },
+      { name: '👤 Creator', value: `<@${poll.creatorId}>`, inline: true }
+    );
+
+    return embed;
+  },
+
+  private createPollComponents(poll: any): ActionRowBuilder<ButtonBuilder | StringSelectMenuBuilder>[] {
+    const components = [];
+
+    if (poll.options.length <= 5) {
+      // Use buttons for 5 or fewer options
+      const buttons = new ActionRowBuilder<ButtonBuilder>();
+      
+      poll.options.forEach((option: string, index: number) => {
+        buttons.addComponents(
+          new ButtonBuilder()
+            .setCustomId(`poll_vote_${poll.id}_${index}`)
+            .setLabel(`${option.substring(0, 80)}`)
+            .setStyle(ButtonStyle.Primary)
+            .setEmoji(this.getOptionEmoji(index))
+        );
+      });
+
+      components.push(buttons);
+    } else {
+      // Use select menu for more than 5 options
+      const selectMenu = new ActionRowBuilder<StringSelectMenuBuilder>()
+        .addComponents(
+          new StringSelectMenuBuilder()
+            .setCustomId(`poll_select_${poll.id}`)
+            .setPlaceholder('Choose your option(s)...')
+            .setMaxValues(poll.multipleChoice ? poll.options.length : 1)
+            .addOptions(
+              poll.options.map((option: string, index: number) => ({
+                label: option.substring(0, 100),
+                value: index.toString(),
+                emoji: this.getOptionEmoji(index)
+              }))
+            )
+        );
+
+      components.push(selectMenu);
+    }
+
+    // Add utility buttons
+    const utilityButtons = new ActionRowBuilder<ButtonBuilder>()
+      .addComponents(
+        new ButtonBuilder()
+          .setCustomId(`poll_results_${poll.id}`)
+          .setLabel('View Results')
+          .setStyle(ButtonStyle.Secondary)
+          .setEmoji('📊'),
+        new ButtonBuilder()
+          .setCustomId(`poll_refresh_${poll.id}`)
+          .setLabel('Refresh')
+          .setStyle(ButtonStyle.Secondary)
+          .setEmoji('🔄')
+      );
+
+    components.push(utilityButtons);
+
+    return components;
+  },
+
+  private getOptionEmoji(index: number): string {
+    const emojis = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣', '🔟'];
+    return emojis[index] || '📌';
+  },
+
+  private createProgressBar(percentage: number): string {
+    const totalBars = 10;
+    const filledBars = Math.round((percentage / 100) * totalBars);
+    const emptyBars = totalBars - filledBars;
+    
+    return '█'.repeat(filledBars) + '░'.repeat(emptyBars);
+  },
+
+  cooldown: 10,
+};
