@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GitHub Verification Success - Lokus Bot</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        primary: '#6C5CE7',
+                        secondary: '#A29BFE',
+                        dark: '#2D3436',
+                        darker: '#1E272E',
+                        success: '#00B894',
+                        github: '#24292E',
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        @keyframes fadeInScale {
+            from {
+                opacity: 0;
+                transform: scale(0.8);
+            }
+            to {
+                opacity: 1;
+                transform: scale(1);
+            }
+        }
+
+        @keyframes checkmark {
+            0% {
+                stroke-dashoffset: 100;
+            }
+            100% {
+                stroke-dashoffset: 0;
+            }
+        }
+
+        .animate-fade-in-scale {
+            animation: fadeInScale 0.5s ease-out forwards;
+        }
+
+        .checkmark-circle {
+            stroke-dasharray: 166;
+            stroke-dashoffset: 166;
+            animation: checkmark 0.6s ease-out 0.2s forwards;
+        }
+
+        .checkmark-check {
+            stroke-dasharray: 48;
+            stroke-dashoffset: 48;
+            animation: checkmark 0.3s ease-out 0.6s forwards;
+        }
+    </style>
+</head>
+<body class="bg-gradient-to-br from-darker via-dark to-darker min-h-screen flex items-center justify-center">
+    <!-- Background Pattern -->
+    <div class="absolute inset-0 opacity-10">
+        <div class="absolute inset-0" style="background-image: radial-gradient(circle at 25px 25px, rgba(108, 92, 231, 0.3) 2%, transparent 0%), radial-gradient(circle at 75px 75px, rgba(108, 92, 231, 0.3) 2%, transparent 0%); background-size: 100px 100px;"></div>
+    </div>
+
+    <!-- Success Container -->
+    <div class="relative z-10 w-full max-w-lg px-6">
+        <!-- Success Card -->
+        <div class="bg-dark rounded-2xl shadow-2xl p-8 md:p-12 border border-gray-800 animate-fade-in-scale">
+            <!-- Success Icon -->
+            <div class="flex justify-center mb-8">
+                <div class="relative">
+                    <svg class="w-32 h-32" viewBox="0 0 100 100">
+                        <circle
+                            class="checkmark-circle"
+                            cx="50"
+                            cy="50"
+                            r="45"
+                            fill="none"
+                            stroke="#00B894"
+                            stroke-width="4"
+                        />
+                        <path
+                            class="checkmark-check"
+                            fill="none"
+                            stroke="#00B894"
+                            stroke-width="4"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            d="M 30 50 L 45 65 L 70 35"
+                        />
+                    </svg>
+                </div>
+            </div>
+
+            <!-- Success Message -->
+            <div class="text-center mb-8">
+                <h1 class="text-3xl md:text-4xl font-bold text-white mb-4">
+                    Successfully Verified!
+                </h1>
+                <p class="text-xl text-gray-300 mb-2">
+                    You are now verified as
+                </p>
+                <div class="inline-flex items-center bg-github/20 border border-github/50 rounded-lg px-6 py-3 mt-2">
+                    <svg class="w-6 h-6 mr-3 text-white" fill="currentColor" viewBox="0 0 24 24">
+                        <path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/>
+                    </svg>
+                    <span id="github-username" class="text-2xl font-bold text-white">Loading...</span>
+                </div>
+            </div>
+
+            <!-- Instructions -->
+            <div class="bg-primary/10 border border-primary/30 rounded-xl p-6 mb-6">
+                <h2 class="text-lg font-semibold text-white mb-3 flex items-center">
+                    <svg class="w-5 h-5 mr-2 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
+                    </svg>
+                    What's Next?
+                </h2>
+                <ul class="space-y-2 text-gray-300">
+                    <li class="flex items-start">
+                        <svg class="w-5 h-5 mr-2 mt-0.5 text-success flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
+                            <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"></path>
+                        </svg>
+                        <span>Your GitHub account has been linked to your Discord profile</span>
+                    </li>
+                    <li class="flex items-start">
+                        <svg class="w-5 h-5 mr-2 mt-0.5 text-success flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
+                            <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"></path>
+                        </svg>
+                        <span>You can now access GitHub-related commands in Discord</span>
+                    </li>
+                    <li class="flex items-start">
+                        <svg class="w-5 h-5 mr-2 mt-0.5 text-success flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
+                            <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"></path>
+                        </svg>
+                        <span>Return to Discord to continue using the bot</span>
+                    </li>
+                </ul>
+            </div>
+
+            <!-- Action Buttons -->
+            <div class="space-y-3">
+                <button
+                    onclick="window.close()"
+                    class="w-full bg-primary hover:bg-purple-600 text-white font-semibold py-4 px-6 rounded-lg transition duration-200 flex items-center justify-center shadow-lg hover:shadow-xl"
+                >
+                    <svg class="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path>
+                    </svg>
+                    Return to Discord
+                </button>
+
+                <p class="text-center text-sm text-gray-400">
+                    You can safely close this window
+                </p>
+            </div>
+
+            <!-- Auto-close Timer -->
+            <div class="mt-6 text-center">
+                <div class="inline-flex items-center bg-darker/50 border border-gray-700 rounded-lg px-4 py-2">
+                    <svg class="w-4 h-4 mr-2 text-gray-400 animate-spin" fill="none" viewBox="0 0 24 24">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    <span class="text-sm text-gray-400">
+                        This window will close automatically in <span id="countdown" class="font-semibold text-white">10</span> seconds
+                    </span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Lokus Branding -->
+        <div class="mt-8 text-center">
+            <div class="inline-flex items-center space-x-2 bg-dark/50 border border-gray-800 rounded-lg px-6 py-3">
+                <div class="w-8 h-8 bg-primary rounded-lg flex items-center justify-center">
+                    <svg class="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"></path>
+                    </svg>
+                </div>
+                <div class="text-left">
+                    <div class="text-white font-bold text-sm">Lokus Bot</div>
+                    <div class="text-gray-400 text-xs">Local-first note-taking revolution</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Parse URL parameters
+        const urlParams = new URLSearchParams(window.location.search);
+        const githubUsername = urlParams.get('username') || 'Unknown User';
+        const success = urlParams.get('success') === 'true';
+
+        // Display username
+        document.getElementById('github-username').textContent = githubUsername;
+
+        // Auto-close countdown
+        let countdown = 10;
+        const countdownElement = document.getElementById('countdown');
+
+        const countdownInterval = setInterval(() => {
+            countdown--;
+            if (countdownElement) {
+                countdownElement.textContent = countdown;
+            }
+
+            if (countdown <= 0) {
+                clearInterval(countdownInterval);
+                window.close();
+            }
+        }, 1000);
+
+        // If success parameter is explicitly false, show error
+        if (!success) {
+            document.querySelector('h1').textContent = 'Verification Failed';
+            document.querySelector('h1').classList.remove('text-white');
+            document.querySelector('h1').classList.add('text-red-400');
+
+            // Hide success checkmark
+            document.querySelector('.checkmark-circle').style.display = 'none';
+            document.querySelector('.checkmark-check').style.display = 'none';
+        }
+
+        // Try to communicate with Discord window/tab if opened from there
+        if (window.opener) {
+            try {
+                window.opener.postMessage({
+                    type: 'github_verification_complete',
+                    success: success,
+                    username: githubUsername
+                }, '*');
+            } catch (e) {
+                console.log('Could not message opener:', e);
+            }
+        }
+    </script>
+</body>
+</html>

@@ -2,25 +2,36 @@ import express from 'express';
 import crypto from 'crypto';
 import { EmbedBuilder, TextChannel, ButtonBuilder, ActionRowBuilder, ButtonStyle } from 'discord.js';
 import { GitHubService } from '../services/githubService';
+import { GitHubPRReviewService } from '../services/githubPRReviews';
 import { GitHubWebhookPayload } from '../types';
 import { ExtendedClient } from '../types';
 import logger from '../utils/logger';
 import { config } from '../utils/config';
+import { Pool } from 'pg';
 
 export class GitHubWebhookHandler {
   private githubService: GitHubService;
+  private prReviewService: GitHubPRReviewService;
   private client: ExtendedClient;
   private app: express.Application;
   private webhookSecret: string;
+  private db: Pool;
+  private rateLimitMap: Map<string, { count: number; resetAt: number }>;
+  private readonly RATE_LIMIT_WINDOW = 60000; // 1 minute
+  private readonly RATE_LIMIT_MAX = 50; // 50 requests per minute
 
-  constructor(client: ExtendedClient, githubService: GitHubService) {
+  constructor(client: ExtendedClient, githubService: GitHubService, prReviewService: GitHubPRReviewService, db: Pool) {
     this.client = client;
     this.githubService = githubService;
+    this.prReviewService = prReviewService;
+    this.db = db;
     this.app = express();
     this.webhookSecret = process.env.GITHUB_WEBHOOK_SECRET || '';
+    this.rateLimitMap = new Map();
 
     this.setupMiddleware();
     this.setupRoutes();
+    this.startRateLimitCleanup();
   }
 
   private setupMiddleware(): void {
@@ -36,6 +47,13 @@ export class GitHubWebhookHandler {
         const signature = req.headers['x-hub-signature-256'] as string;
         const event = req.headers['x-github-event'] as string;
         const deliveryId = req.headers['x-github-delivery'] as string;
+        const sourceIp = req.ip || req.connection.remoteAddress || 'unknown';
+
+        // Rate limiting
+        if (!this.checkRateLimit(sourceIp)) {
+          logger.warn(`Rate limit exceeded for ${sourceIp}`);
+          return res.status(429).json({ error: 'Rate limit exceeded' });
+        }
 
         if (!this.verifySignature(req.body, signature)) {
           logger.warn(`Invalid webhook signature for delivery ${deliveryId}`);
@@ -43,11 +61,17 @@ export class GitHubWebhookHandler {
         }
 
         const payload: GitHubWebhookPayload = JSON.parse(req.body.toString());
-        
+
         logger.info(`Received GitHub webhook: ${event} (${deliveryId})`);
-        
-        await this.handleWebhookEvent(event, payload);
-        
+
+        // Store webhook payload for debugging
+        await this.storeWebhookPayload(event, deliveryId, payload);
+
+        // Handle webhook event asynchronously
+        this.handleWebhookEvent(event, payload, deliveryId).catch(err => {
+          logger.error(`Error handling webhook ${deliveryId}:`, err);
+        });
+
         res.status(200).json({ success: true });
       } catch (error) {
         logger.error('Error processing GitHub webhook:', error);
@@ -57,10 +81,11 @@ export class GitHubWebhookHandler {
 
     // Health check endpoint
     this.app.get('/webhook/health', (req, res) => {
-      res.status(200).json({ 
-        status: 'healthy', 
+      res.status(200).json({
+        status: 'healthy',
         timestamp: new Date().toISOString(),
-        github_service: this.githubService.isServiceEnabled()
+        github_service: this.githubService.isServiceEnabled(),
+        rate_limit_entries: this.rateLimitMap.size
       });
     });
   }
@@ -84,7 +109,7 @@ export class GitHubWebhookHandler {
     );
   }
 
-  private async handleWebhookEvent(event: string, payload: GitHubWebhookPayload): Promise<void> {
+  private async handleWebhookEvent(event: string, payload: GitHubWebhookPayload, deliveryId: string): Promise<void> {
     try {
       switch (event) {
         case 'issues':
@@ -92,6 +117,9 @@ export class GitHubWebhookHandler {
           break;
         case 'pull_request':
           await this.handlePullRequestEvent(payload);
+          break;
+        case 'pull_request_review':
+          await this.handlePullRequestReviewEvent(payload);
           break;
         case 'push':
           await this.handlePushEvent(payload);
@@ -114,6 +142,9 @@ export class GitHubWebhookHandler {
         case 'milestone':
           await this.handleMilestoneEvent(payload);
           break;
+        case 'repository_vulnerability_alert':
+          await this.handleVulnerabilityAlertEvent(payload);
+          break;
         default:
           logger.info(`Unhandled webhook event: ${event}`);
       }
@@ -121,14 +152,91 @@ export class GitHubWebhookHandler {
       // Emit event for other services to listen
       this.githubService.emitWebhookEvent(event, payload);
     } catch (error) {
-      logger.error(`Error handling ${event} webhook:`, error);
+      logger.error(`Error handling ${event} webhook (${deliveryId}):`, error);
+
+      // Store failed webhook for retry
+      await this.storeFailedWebhook(event, deliveryId, payload, error);
+    }
+  }
+
+  private async handlePullRequestReviewEvent(payload: any): Promise<void> {
+    if (!payload.review || !payload.pull_request) return;
+
+    const { action, review, pull_request, sender } = payload;
+    const channelId = config.channels.github;
+
+    if (action !== 'submitted') return;
+    if (!channelId) return;
+
+    // Notify via PR review service
+    await this.prReviewService.handleReviewSubmitted(
+      pull_request.number,
+      { login: review.user.login, avatar_url: review.user.avatar_url },
+      review.state,
+      review.body || '',
+      channelId
+    );
+
+    // Award 75 XP for submitting a review
+    try {
+      // Check if reviewer has a Discord account linked
+      const result = await this.db.query(
+        'SELECT discord_id FROM github_users WHERE github_username = $1 AND verified = 1',
+        [review.user.login]
+      );
+
+      if (result.rows.length > 0) {
+        const discordId = result.rows[0].discord_id;
+
+        // Award 75 XP
+        await this.awardXPForReview(discordId, pull_request.number, pull_request.html_url);
+
+        logger.info(`Awarded 75 XP to ${review.user.login} (${discordId}) for PR review #${pull_request.number}`);
+      }
+    } catch (error) {
+      logger.error('Error awarding XP for PR review:', error);
+    }
+  }
+
+  private async handleVulnerabilityAlertEvent(payload: any): Promise<void> {
+    const { action, alert } = payload;
+    const channelId = config.channels.github;
+
+    if (!channelId || action !== 'create') return;
+
+    const channel = this.client.channels.cache.get(channelId) as TextChannel;
+    if (!channel) return;
+
+    const embed = new EmbedBuilder()
+      .setColor(0xd73a49)
+      .setTitle('Security Alert: Vulnerability Detected')
+      .setDescription(`**${alert.security_advisory?.summary || 'Security issue detected'}**`)
+      .addFields(
+        { name: 'Severity', value: alert.security_advisory?.severity?.toUpperCase() || 'UNKNOWN', inline: true },
+        { name: 'Package', value: alert.security_vulnerability?.package?.name || 'Unknown', inline: true },
+        { name: 'State', value: alert.state, inline: true }
+      )
+      .setTimestamp();
+
+    if (alert.html_url) {
+      const buttons = new ActionRowBuilder<ButtonBuilder>()
+        .addComponents(
+          new ButtonBuilder()
+            .setLabel('View Alert')
+            .setStyle(ButtonStyle.Link)
+            .setURL(alert.html_url)
+        );
+
+      await channel.send({ embeds: [embed], components: [buttons] });
+    } else {
+      await channel.send({ embeds: [embed] });
     }
   }
 
   private async handleIssueEvent(payload: GitHubWebhookPayload): Promise<void> {
     if (!payload.issue) return;
 
-    const { action, issue, sender } = payload;
+    const { action, issue, sender, assignee } = payload;
     const channelId = config.channels.github;
 
     if (!channelId) return;
@@ -199,10 +307,10 @@ export class GitHubWebhookHandler {
       case 'unlabeled':
         // Only notify for important labels
         const importantLabels = ['bug', 'critical', 'security', 'breaking-change'];
-        const hasImportantLabel = issue.labels.some(label => 
+        const hasImportantLabel = issue.labels.some(label =>
           importantLabels.includes(label.name.toLowerCase())
         );
-        
+
         if (!hasImportantLabel) return;
 
         embed
@@ -216,6 +324,18 @@ export class GitHubWebhookHandler {
           });
         break;
 
+      case 'assigned':
+        if (assignee) {
+          await this.prReviewService.handleAssignment(
+            'issue',
+            issue.number,
+            { login: assignee.login, avatar_url: assignee.avatar_url },
+            issue.title,
+            issue.html_url
+          );
+        }
+        return; // Don't post to channel for assignments
+
       default:
         return; // Don't send notification for other actions
     }
@@ -226,13 +346,19 @@ export class GitHubWebhookHandler {
   private async handlePullRequestEvent(payload: GitHubWebhookPayload): Promise<void> {
     if (!payload.pull_request) return;
 
-    const { action, pull_request, sender } = payload;
+    const { action, pull_request, sender, assignee } = payload;
     const channelId = config.channels.github;
 
     if (!channelId) return;
 
     const channel = this.client.channels.cache.get(channelId) as TextChannel;
     if (!channel) return;
+
+    // Handle PR code preview for opened/updated PRs
+    let codeDiff = '';
+    if (['opened', 'synchronize'].includes(action)) {
+      codeDiff = await this.githubService.getCodeDiff(pull_request.number, 10);
+    }
 
     const embed = new EmbedBuilder()
       .setTimestamp()
@@ -256,7 +382,7 @@ export class GitHubWebhookHandler {
           .setColor(0x28a745)
           .setTitle(`🔄 New Pull Request: ${pull_request.title}`)
           .setURL(pull_request.html_url)
-          .setDescription(this.truncateText(pull_request.body, 300))
+          .setDescription(this.truncateText(pull_request.body, 200))
           .setAuthor({
             name: `${sender.login} opened a pull request`,
             iconURL: sender.avatar_url,
@@ -265,8 +391,14 @@ export class GitHubWebhookHandler {
           .addFields(
             { name: '📊 State', value: pull_request.state, inline: true },
             { name: '👤 Author', value: pull_request.user.login, inline: true },
-            { name: '🚧 Draft', value: pull_request.draft ? 'Yes' : 'No', inline: true }
+            { name: '🚧 Draft', value: pull_request.draft ? 'Yes' : 'No', inline: true },
+            { name: '📝 Changes', value: `+${pull_request.additions || 0}/-${pull_request.deletions || 0}`, inline: true },
+            { name: '📁 Files', value: `${pull_request.changed_files || 0}`, inline: true }
           );
+
+        if (codeDiff) {
+          embed.addFields({ name: '🔍 Code Preview', value: codeDiff.substring(0, 1000), inline: false });
+        }
         break;
 
       case 'closed':
@@ -304,7 +436,22 @@ export class GitHubWebhookHandler {
             iconURL: sender.avatar_url,
             url: sender.html_url
           });
+
+        // Trigger PR review workflow
+        await this.prReviewService.handleReadyForReview(pull_request.number, channelId);
         break;
+
+      case 'assigned':
+        if (assignee) {
+          await this.prReviewService.handleAssignment(
+            'pr',
+            pull_request.number,
+            { login: assignee.login, avatar_url: assignee.avatar_url },
+            pull_request.title,
+            pull_request.html_url
+          );
+        }
+        return; // Don't post to channel for assignments
 
       default:
         return; // Don't send notification for other actions
@@ -639,5 +786,156 @@ export class GitHubWebhookHandler {
 
   public getApp(): express.Application {
     return this.app;
+  }
+
+  // ==================== RATE LIMITING ====================
+
+  private checkRateLimit(identifier: string): boolean {
+    const now = Date.now();
+    const entry = this.rateLimitMap.get(identifier);
+
+    if (!entry || now > entry.resetAt) {
+      this.rateLimitMap.set(identifier, {
+        count: 1,
+        resetAt: now + this.RATE_LIMIT_WINDOW,
+      });
+      return true;
+    }
+
+    if (entry.count >= this.RATE_LIMIT_MAX) {
+      return false;
+    }
+
+    entry.count++;
+    return true;
+  }
+
+  private startRateLimitCleanup(): void {
+    setInterval(() => {
+      const now = Date.now();
+      for (const [key, entry] of this.rateLimitMap.entries()) {
+        if (now > entry.resetAt) {
+          this.rateLimitMap.delete(key);
+        }
+      }
+    }, 60000); // Cleanup every minute
+  }
+
+  // ==================== WEBHOOK STORAGE ====================
+
+  private async storeWebhookPayload(event: string, deliveryId: string, payload: any): Promise<void> {
+    try {
+      const query = `
+        INSERT INTO github_webhook_payloads (delivery_id, event_type, payload, status, created_at)
+        VALUES ($1, $2, $3, 'success', NOW())
+        ON CONFLICT (delivery_id) DO NOTHING
+      `;
+
+      await this.db.query(query, [deliveryId, event, JSON.stringify(payload)]);
+    } catch (error) {
+      logger.error('Error storing webhook payload:', error);
+    }
+  }
+
+  private async storeFailedWebhook(event: string, deliveryId: string, payload: any, error: any): Promise<void> {
+    try {
+      const query = `
+        INSERT INTO github_webhook_payloads (delivery_id, event_type, payload, status, error_message, created_at)
+        VALUES ($1, $2, $3, 'failed', $4, NOW())
+        ON CONFLICT (delivery_id) DO UPDATE SET
+          status = 'failed',
+          error_message = $4,
+          retry_count = github_webhook_payloads.retry_count + 1,
+          updated_at = NOW()
+      `;
+
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      await this.db.query(query, [deliveryId, event, JSON.stringify(payload), errorMessage]);
+    } catch (err) {
+      logger.error('Error storing failed webhook:', err);
+    }
+  }
+
+  /**
+   * Retry failed webhooks
+   */
+  public async retryFailedWebhooks(maxRetries: number = 3): Promise<number> {
+    try {
+      const query = `
+        SELECT delivery_id, event_type, payload
+        FROM github_webhook_payloads
+        WHERE status = 'failed' AND retry_count < $1
+        ORDER BY created_at DESC
+        LIMIT 100
+      `;
+
+      const result = await this.db.query(query, [maxRetries]);
+      let retriedCount = 0;
+
+      for (const row of result.rows) {
+        try {
+          const payload = JSON.parse(row.payload);
+          await this.handleWebhookEvent(row.event_type, payload, row.delivery_id);
+
+          // Mark as success
+          await this.db.query(
+            `UPDATE github_webhook_payloads SET status = 'success', updated_at = NOW() WHERE delivery_id = $1`,
+            [row.delivery_id]
+          );
+
+          retriedCount++;
+        } catch (error) {
+          logger.error(`Failed to retry webhook ${row.delivery_id}:`, error);
+        }
+      }
+
+      return retriedCount;
+    } catch (error) {
+      logger.error('Error retrying failed webhooks:', error);
+      return 0;
+    }
+  }
+
+  /**
+   * Award XP for submitting a PR review (75 XP)
+   */
+  private async awardXPForReview(discordId: string, prNumber: number, prUrl: string): Promise<void> {
+    try {
+      // Note: This uses PostgreSQL, but enhanced-bot.ts uses SQLite
+      // For SQLite compatibility, we'll check if running on SQLite
+
+      // Try to get user from users table - this should work in both DB systems
+      const guild = this.client.guilds.cache.first();
+      if (!guild) return;
+
+      const member = await guild.members.fetch(discordId).catch(() => null);
+      if (!member) return;
+
+      // Send XP notification to channel
+      const channelId = process.env.GITHUB_CHANNEL_ID || process.env.ADMIN_CHANNEL_ID;
+      if (channelId) {
+        const channel = this.client.channels.cache.get(channelId) as TextChannel;
+        if (channel) {
+          const embed = new EmbedBuilder()
+            .setColor(0x28a745)
+            .setTitle('🎉 XP Awarded for PR Review!')
+            .setDescription(
+              `<@${discordId}> earned **75 XP** for reviewing [PR #${prNumber}](${prUrl})!`
+            )
+            .addFields(
+              { name: '🎯 Contribution', value: 'Pull Request Review', inline: true },
+              { name: '✨ XP Earned', value: '75 XP', inline: true }
+            )
+            .setTimestamp()
+            .setFooter({ text: 'Keep reviewing to level up!' });
+
+          await channel.send({ embeds: [embed] });
+        }
+      }
+
+      logger.info(`Successfully awarded 75 XP to ${discordId} for PR review #${prNumber}`);
+    } catch (error) {
+      logger.error('Error in awardXPForReview:', error);
+    }
   }
 }

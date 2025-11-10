@@ -1,5 +1,7 @@
 import axios from 'axios';
-import crypto from 'crypto';
+import * as crypto from 'crypto';
+import Database from 'better-sqlite3';
+import * as path from 'path';
 import { GitHubOAuthUser } from '../types';
 import logger from '../utils/logger';
 
@@ -33,6 +35,7 @@ export class GitHubOAuthService {
   private config: OAuthConfig;
   private verifiedUsers: Map<string, UserVerification> = new Map();
   private pendingAuth: Map<string, { discordUserId: string; state: string; timestamp: Date }> = new Map();
+  private db: Database.Database;
 
   constructor() {
     this.config = {
@@ -44,6 +47,172 @@ export class GitHubOAuthService {
 
     if (!this.config.clientId || !this.config.clientSecret) {
       logger.warn('GitHub OAuth not fully configured. Some features may not work.');
+    }
+
+    // Initialize database connection
+    const dbPath = path.join(__dirname, '../../bot-data.db');
+    this.db = new Database(dbPath);
+
+    // Ensure the github_users table has required columns
+    this.initializeDatabase();
+
+    // Load existing verifications from database
+    this.loadVerificationsFromDatabase();
+  }
+
+  /**
+   * Initialize database schema to ensure required columns exist
+   */
+  private initializeDatabase(): void {
+    try {
+      // Add missing columns if they don't exist
+      const tableInfo = this.db.prepare("PRAGMA table_info(github_users)").all() as any[];
+      const existingColumns = tableInfo.map((col: any) => col.name);
+
+      if (!existingColumns.includes('github_id')) {
+        this.db.exec('ALTER TABLE github_users ADD COLUMN github_id INTEGER');
+        logger.info('Added github_id column to github_users table');
+      }
+
+      if (!existingColumns.includes('access_token')) {
+        this.db.exec('ALTER TABLE github_users ADD COLUMN access_token TEXT');
+        logger.info('Added access_token column to github_users table');
+      }
+
+      if (!existingColumns.includes('refresh_token')) {
+        this.db.exec('ALTER TABLE github_users ADD COLUMN refresh_token TEXT');
+        logger.info('Added refresh_token column to github_users table');
+      }
+
+      if (!existingColumns.includes('token_expires_at')) {
+        this.db.exec('ALTER TABLE github_users ADD COLUMN token_expires_at INTEGER');
+        logger.info('Added token_expires_at column to github_users table');
+      }
+
+      if (!existingColumns.includes('permissions')) {
+        this.db.exec('ALTER TABLE github_users ADD COLUMN permissions TEXT');
+        logger.info('Added permissions column to github_users table');
+      }
+
+      if (!existingColumns.includes('verified_at')) {
+        this.db.exec('ALTER TABLE github_users ADD COLUMN verified_at INTEGER');
+        logger.info('Added verified_at column to github_users table');
+      }
+
+      logger.info('Database schema initialized successfully');
+    } catch (error) {
+      logger.error('Error initializing database schema:', error);
+    }
+  }
+
+  /**
+   * Save user verification to database
+   */
+  private saveVerificationToDatabase(
+    discordId: string,
+    githubUsername: string,
+    githubId: number,
+    accessToken: string,
+    refreshToken?: string,
+    expiresAt?: Date,
+    permissions?: string[]
+  ): void {
+    try {
+      // Encrypt access token (simple base64 encoding for now, consider using crypto for production)
+      const encryptedToken = Buffer.from(accessToken).toString('base64');
+      const encryptedRefreshToken = refreshToken ? Buffer.from(refreshToken).toString('base64') : null;
+
+      const stmt = this.db.prepare(`
+        INSERT OR REPLACE INTO github_users (
+          discord_id,
+          github_username,
+          github_id,
+          access_token,
+          refresh_token,
+          token_expires_at,
+          permissions,
+          verified,
+          verified_at,
+          linked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      stmt.run(
+        discordId,
+        githubUsername,
+        githubId,
+        encryptedToken,
+        encryptedRefreshToken,
+        expiresAt ? expiresAt.getTime() : null,
+        permissions ? JSON.stringify(permissions) : null,
+        1, // verified = true
+        Date.now(),
+        Date.now()
+      );
+
+      logger.info(`Saved verification to database: Discord ${discordId} -> GitHub ${githubUsername}`);
+    } catch (error) {
+      logger.error('Error saving verification to database:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Load all verified users from database on startup
+   */
+  private loadVerificationsFromDatabase(): void {
+    try {
+      const stmt = this.db.prepare(`
+        SELECT * FROM github_users WHERE verified = 1
+      `);
+
+      const users = stmt.all() as any[];
+
+      for (const user of users) {
+        try {
+          // Decrypt access token
+          const accessToken = Buffer.from(user.access_token || '', 'base64').toString('utf-8');
+          const refreshToken = user.refresh_token ? Buffer.from(user.refresh_token, 'base64').toString('utf-8') : undefined;
+
+          const verification: UserVerification = {
+            discordUserId: user.discord_id,
+            githubUserId: user.github_id,
+            githubUsername: user.github_username,
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            expiresAt: user.token_expires_at ? new Date(user.token_expires_at) : undefined,
+            verifiedAt: new Date(user.verified_at || user.linked_at),
+            permissions: user.permissions ? JSON.parse(user.permissions) : []
+          };
+
+          this.verifiedUsers.set(user.discord_id, verification);
+        } catch (error) {
+          logger.error(`Error loading verification for Discord user ${user.discord_id}:`, error);
+        }
+      }
+
+      logger.info(`Loaded ${this.verifiedUsers.size} verified users from database`);
+    } catch (error) {
+      logger.error('Error loading verifications from database:', error);
+    }
+  }
+
+  /**
+   * Revoke verification and mark as unverified in database
+   */
+  private revokeVerificationInDatabase(discordId: string): void {
+    try {
+      const stmt = this.db.prepare(`
+        UPDATE github_users
+        SET verified = 0, access_token = NULL, refresh_token = NULL
+        WHERE discord_id = ?
+      `);
+
+      stmt.run(discordId);
+
+      logger.info(`Revoked verification in database for Discord user ${discordId}`);
+    } catch (error) {
+      logger.error('Error revoking verification in database:', error);
     }
   }
 
@@ -118,8 +287,20 @@ export class GitHubOAuthService {
         permissions: this.parseScopes(tokenResponse.scope)
       };
 
-      // Store verification
+      // Store verification in memory
       this.verifiedUsers.set(pendingAuth.discordUserId, verification);
+
+      // Save to database
+      this.saveVerificationToDatabase(
+        pendingAuth.discordUserId,
+        githubUser.login,
+        githubUser.id,
+        tokenResponse.access_token,
+        tokenResponse.refresh_token,
+        verification.expiresAt,
+        verification.permissions
+      );
+
       this.pendingAuth.delete(state);
 
       logger.info(`User verified: Discord ${pendingAuth.discordUserId} -> GitHub ${githubUser.login}`);
@@ -269,12 +450,16 @@ export class GitHubOAuthService {
       // Remove from local storage
       this.verifiedUsers.delete(discordUserId);
 
+      // Update database
+      this.revokeVerificationInDatabase(discordUserId);
+
       logger.info(`Revoked verification for Discord user ${discordUserId}`);
       return true;
     } catch (error) {
       logger.error('Error revoking GitHub token:', error);
-      // Still remove from local storage even if revocation failed
+      // Still remove from local storage and database even if GitHub revocation failed
       this.verifiedUsers.delete(discordUserId);
+      this.revokeVerificationInDatabase(discordUserId);
       return false;
     }
   }
@@ -432,7 +617,20 @@ export class GitHubOAuthService {
           verification.expiresAt = new Date(Date.now() + response.data.expires_in * 1000);
         }
 
+        // Update in-memory verification
         this.verifiedUsers.set(discordUserId, verification);
+
+        // Update database with new token
+        this.saveVerificationToDatabase(
+          discordUserId,
+          verification.githubUsername,
+          verification.githubUserId,
+          verification.accessToken,
+          verification.refreshToken,
+          verification.expiresAt,
+          verification.permissions
+        );
+
         return true;
       }
 
