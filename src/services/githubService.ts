@@ -831,4 +831,490 @@ export class GitHubService extends EventEmitter {
     this.emit('webhook', { event, payload });
     this.emit(event, payload);
   }
+
+  // Enhanced PR Methods with Code Diff
+  async getPullRequestDetails(prNumber: number): Promise<any> {
+    if (!this.isEnabled || !this.octokit) {
+      throw new Error('GitHub service is not available');
+    }
+
+    try {
+      const [prResponse, filesResponse, reviewsResponse, commitsResponse] = await Promise.all([
+        this.octokit.rest.pulls.get({
+          owner: config.githubRepo.owner,
+          repo: config.githubRepo.name,
+          pull_number: prNumber,
+        }),
+        this.octokit.rest.pulls.listFiles({
+          owner: config.githubRepo.owner,
+          repo: config.githubRepo.name,
+          pull_number: prNumber,
+          per_page: 100,
+        }),
+        this.octokit.rest.pulls.listReviews({
+          owner: config.githubRepo.owner,
+          repo: config.githubRepo.name,
+          pull_number: prNumber,
+        }),
+        this.octokit.rest.pulls.listCommits({
+          owner: config.githubRepo.owner,
+          repo: config.githubRepo.name,
+          pull_number: prNumber,
+        })
+      ]);
+
+      const pr = prResponse.data;
+      const files = filesResponse.data;
+      const reviews = reviewsResponse.data;
+      const commits = commitsResponse.data;
+
+      return {
+        id: pr.id,
+        number: pr.number,
+        title: pr.title,
+        body: pr.body || '',
+        state: pr.merged_at ? 'merged' : pr.state as 'open' | 'closed',
+        user: {
+          login: pr.user?.login || 'unknown',
+          avatar_url: pr.user?.avatar_url || '',
+          html_url: pr.user?.html_url || '',
+        },
+        html_url: pr.html_url,
+        created_at: pr.created_at,
+        updated_at: pr.updated_at,
+        merged_at: pr.merged_at || undefined,
+        draft: pr.draft,
+        head: {
+          ref: pr.head.ref,
+          sha: pr.head.sha,
+        },
+        base: {
+          ref: pr.base.ref,
+          sha: pr.base.sha,
+        },
+        additions: pr.additions,
+        deletions: pr.deletions,
+        changed_files: pr.changed_files,
+        commits: pr.commits,
+        files: files.map(file => ({
+          filename: file.filename,
+          status: file.status,
+          additions: file.additions,
+          deletions: file.deletions,
+          changes: file.changes,
+          patch: file.patch,
+          blob_url: file.blob_url,
+        })),
+        reviews: reviews.map(review => ({
+          id: review.id,
+          user: {
+            login: review.user?.login || 'unknown',
+            avatar_url: review.user?.avatar_url || '',
+          },
+          state: review.state,
+          body: review.body || '',
+          submitted_at: review.submitted_at,
+        })),
+        commits_data: commits.map(commit => ({
+          sha: commit.sha,
+          message: commit.commit.message,
+          author: {
+            name: commit.commit.author?.name || 'unknown',
+            email: commit.commit.author?.email || '',
+            date: commit.commit.author?.date || '',
+          },
+          html_url: commit.html_url,
+        })),
+        requested_reviewers: pr.requested_reviewers?.map(reviewer => ({
+          login: reviewer.login,
+          avatar_url: reviewer.avatar_url,
+        })) || [],
+        labels: pr.labels.map(label => ({
+          name: typeof label === 'string' ? label : label.name || '',
+          color: typeof label === 'string' ? '' : label.color || '',
+        })),
+      };
+    } catch (error) {
+      logger.error(`Error fetching PR #${prNumber} details:`, error);
+      throw error;
+    }
+  }
+
+  async getCodeDiff(prNumber: number, maxLines: number = 10): Promise<string> {
+    if (!this.isEnabled || !this.octokit) {
+      throw new Error('GitHub service is not available');
+    }
+
+    try {
+      const filesResponse = await this.octokit.rest.pulls.listFiles({
+        owner: config.githubRepo.owner,
+        repo: config.githubRepo.name,
+        pull_number: prNumber,
+        per_page: 5,
+      });
+
+      const files = filesResponse.data;
+      if (files.length === 0) return 'No file changes';
+
+      let diffPreview = '';
+      let lineCount = 0;
+
+      for (const file of files.slice(0, 3)) {
+        if (!file.patch) continue;
+
+        const lines = file.patch.split('\n').slice(0, maxLines - lineCount);
+        diffPreview += `**${file.filename}**\n\`\`\`diff\n${lines.join('\n')}\n\`\`\`\n`;
+        lineCount += lines.length;
+
+        if (lineCount >= maxLines) break;
+      }
+
+      return diffPreview || 'No diff preview available';
+    } catch (error) {
+      logger.error('Error fetching code diff:', error);
+      return 'Error fetching diff';
+    }
+  }
+
+  // Commit Activity Methods
+  async getRecentCommits(limit: number = 10, branch?: string): Promise<any[]> {
+    if (!this.isEnabled || !this.octokit) {
+      throw new Error('GitHub service is not available');
+    }
+
+    try {
+      const response = await this.octokit.rest.repos.listCommits({
+        owner: config.githubRepo.owner,
+        repo: config.githubRepo.name,
+        per_page: limit,
+        sha: branch,
+      });
+
+      return response.data.map(commit => ({
+        sha: commit.sha,
+        short_sha: commit.sha.substring(0, 7),
+        message: commit.commit.message,
+        author: {
+          name: commit.commit.author?.name || 'unknown',
+          email: commit.commit.author?.email || '',
+          username: commit.author?.login || '',
+          avatar_url: commit.author?.avatar_url || '',
+        },
+        committer: {
+          name: commit.commit.committer?.name || 'unknown',
+          date: commit.commit.committer?.date || '',
+        },
+        html_url: commit.html_url,
+        date: commit.commit.author?.date || '',
+        stats: commit.stats || { additions: 0, deletions: 0, total: 0 },
+        files: commit.files?.map(file => ({
+          filename: file.filename,
+          status: file.status,
+          additions: file.additions,
+          deletions: file.deletions,
+        })) || [],
+      }));
+    } catch (error) {
+      logger.error('Error fetching recent commits:', error);
+      throw error;
+    }
+  }
+
+  async getCommitDetails(sha: string): Promise<any> {
+    if (!this.isEnabled || !this.octokit) {
+      throw new Error('GitHub service is not available');
+    }
+
+    try {
+      const response = await this.octokit.rest.repos.getCommit({
+        owner: config.githubRepo.owner,
+        repo: config.githubRepo.name,
+        ref: sha,
+      });
+
+      const commit = response.data;
+      return {
+        sha: commit.sha,
+        short_sha: commit.sha.substring(0, 7),
+        message: commit.commit.message,
+        author: {
+          name: commit.commit.author?.name || 'unknown',
+          email: commit.commit.author?.email || '',
+          username: commit.author?.login || '',
+          avatar_url: commit.author?.avatar_url || '',
+        },
+        committer: {
+          name: commit.commit.committer?.name || 'unknown',
+          date: commit.commit.committer?.date || '',
+        },
+        html_url: commit.html_url,
+        date: commit.commit.author?.date || '',
+        stats: commit.stats || { additions: 0, deletions: 0, total: 0 },
+        files: commit.files?.map(file => ({
+          filename: file.filename,
+          status: file.status,
+          additions: file.additions,
+          deletions: file.deletions,
+          patch: file.patch,
+        })) || [],
+      };
+    } catch (error) {
+      logger.error('Error fetching commit details:', error);
+      throw error;
+    }
+  }
+
+  // Issue Assignment Methods
+  async assignIssue(issueNumber: number, assignees: string[]): Promise<any> {
+    if (!this.isEnabled || !this.octokit) {
+      throw new Error('GitHub service is not available');
+    }
+
+    try {
+      const response = await this.octokit.rest.issues.addAssignees({
+        owner: config.githubRepo.owner,
+        repo: config.githubRepo.name,
+        issue_number: issueNumber,
+        assignees,
+      });
+
+      return {
+        success: true,
+        issue_number: issueNumber,
+        assignees: response.data.assignees?.map(a => a.login) || [],
+      };
+    } catch (error) {
+      logger.error('Error assigning issue:', error);
+      throw error;
+    }
+  }
+
+  async unassignIssue(issueNumber: number, assignees: string[]): Promise<any> {
+    if (!this.isEnabled || !this.octokit) {
+      throw new Error('GitHub service is not available');
+    }
+
+    try {
+      const response = await this.octokit.rest.issues.removeAssignees({
+        owner: config.githubRepo.owner,
+        repo: config.githubRepo.name,
+        issue_number: issueNumber,
+        assignees,
+      });
+
+      return {
+        success: true,
+        issue_number: issueNumber,
+      };
+    } catch (error) {
+      logger.error('Error unassigning issue:', error);
+      throw error;
+    }
+  }
+
+  // Repository Watching
+  async getRepositoryEvents(limit: number = 20): Promise<any[]> {
+    if (!this.isEnabled || !this.octokit) {
+      throw new Error('GitHub service is not available');
+    }
+
+    try {
+      const response = await this.octokit.rest.activity.listRepoEvents({
+        owner: config.githubRepo.owner,
+        repo: config.githubRepo.name,
+        per_page: limit,
+      });
+
+      return response.data.map(event => ({
+        id: event.id,
+        type: event.type,
+        actor: {
+          login: event.actor.login,
+          avatar_url: event.actor.avatar_url,
+        },
+        created_at: event.created_at,
+        payload: event.payload,
+      }));
+    } catch (error) {
+      logger.error('Error fetching repository events:', error);
+      throw error;
+    }
+  }
+
+  // CODEOWNERS Parsing
+  async getCodeowners(): Promise<Map<string, string[]>> {
+    if (!this.isEnabled || !this.octokit) {
+      throw new Error('GitHub service is not available');
+    }
+
+    try {
+      const paths = ['CODEOWNERS', '.github/CODEOWNERS', 'docs/CODEOWNERS'];
+      let content: string | null = null;
+
+      for (const path of paths) {
+        try {
+          const response = await this.octokit.rest.repos.getContent({
+            owner: config.githubRepo.owner,
+            repo: config.githubRepo.name,
+            path,
+          });
+
+          if ('content' in response.data) {
+            content = Buffer.from(response.data.content, 'base64').toString('utf-8');
+            break;
+          }
+        } catch (err) {
+          // File not found, try next path
+          continue;
+        }
+      }
+
+      if (!content) {
+        return new Map();
+      }
+
+      const codeowners = new Map<string, string[]>();
+      const lines = content.split('\n');
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+
+        const parts = trimmed.split(/\s+/);
+        if (parts.length < 2) continue;
+
+        const pattern = parts[0];
+        const owners = parts.slice(1);
+        codeowners.set(pattern, owners);
+      }
+
+      return codeowners;
+    } catch (error) {
+      logger.error('Error fetching CODEOWNERS:', error);
+      return new Map();
+    }
+  }
+
+  // Get PR reviewers from CODEOWNERS
+  async getSuggestedReviewers(prNumber: number): Promise<string[]> {
+    if (!this.isEnabled || !this.octokit) {
+      throw new Error('GitHub service is not available');
+    }
+
+    try {
+      const [prFiles, codeowners] = await Promise.all([
+        this.octokit.rest.pulls.listFiles({
+          owner: config.githubRepo.owner,
+          repo: config.githubRepo.name,
+          pull_number: prNumber,
+        }),
+        this.getCodeowners(),
+      ]);
+
+      const reviewers = new Set<string>();
+
+      for (const file of prFiles.data) {
+        for (const [pattern, owners] of codeowners) {
+          // Simple pattern matching (can be improved)
+          if (this.matchesPattern(file.filename, pattern)) {
+            owners.forEach(owner => reviewers.add(owner.replace('@', '')));
+          }
+        }
+      }
+
+      return Array.from(reviewers);
+    } catch (error) {
+      logger.error('Error getting suggested reviewers:', error);
+      return [];
+    }
+  }
+
+  private matchesPattern(filename: string, pattern: string): boolean {
+    // Simple glob-like pattern matching
+    const regex = pattern
+      .replace(/\./g, '\\.')
+      .replace(/\*/g, '.*')
+      .replace(/\?/g, '.');
+    return new RegExp(`^${regex}$`).test(filename);
+  }
+
+  // Request PR Reviews
+  async requestReviewers(prNumber: number, reviewers: string[]): Promise<any> {
+    if (!this.isEnabled || !this.octokit) {
+      throw new Error('GitHub service is not available');
+    }
+
+    try {
+      const response = await this.octokit.rest.pulls.requestReviewers({
+        owner: config.githubRepo.owner,
+        repo: config.githubRepo.name,
+        pull_number: prNumber,
+        reviewers,
+      });
+
+      return {
+        success: true,
+        requested_reviewers: response.data.requested_reviewers?.map(r => r.login) || [],
+      };
+    } catch (error) {
+      logger.error('Error requesting reviewers:', error);
+      throw error;
+    }
+  }
+
+  // Deployment/Workflow Triggering
+  async triggerWorkflow(workflowId: string | number, ref: string = 'main', inputs?: Record<string, any>): Promise<any> {
+    if (!this.isEnabled || !this.octokit) {
+      throw new Error('GitHub service is not available');
+    }
+
+    try {
+      await this.octokit.rest.actions.createWorkflowDispatch({
+        owner: config.githubRepo.owner,
+        repo: config.githubRepo.name,
+        workflow_id: workflowId,
+        ref,
+        inputs: inputs || {},
+      });
+
+      return {
+        success: true,
+        message: `Workflow ${workflowId} triggered on ${ref}`,
+      };
+    } catch (error) {
+      logger.error('Error triggering workflow:', error);
+      throw error;
+    }
+  }
+
+  // Security & Vulnerability Alerts
+  async getVulnerabilityAlerts(): Promise<any[]> {
+    if (!this.isEnabled || !this.octokit) {
+      throw new Error('GitHub service is not available');
+    }
+
+    try {
+      // Note: Requires GitHub Advanced Security
+      const response = await this.octokit.rest.dependabot.listAlertsForRepo({
+        owner: config.githubRepo.owner,
+        repo: config.githubRepo.name,
+        state: 'open',
+      });
+
+      return response.data.map(alert => ({
+        number: alert.number,
+        state: alert.state,
+        severity: alert.security_advisory.severity,
+        summary: alert.security_advisory.summary,
+        description: alert.security_advisory.description,
+        vulnerable_package: alert.security_vulnerability.package.name,
+        html_url: alert.html_url,
+        created_at: alert.created_at,
+      }));
+    } catch (error) {
+      // API might not be available without proper permissions
+      logger.warn('Vulnerability alerts not available:', error);
+      return [];
+    }
+  }
 }

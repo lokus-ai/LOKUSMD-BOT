@@ -91,16 +91,58 @@ client.on(Events.InteractionCreate, async (interaction) => {
 });
 
 // Handle message events (for basic functionality)
-client.on(Events.MessageCreate, (message) => {
+client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot) return;
-  
+
   // Simple prefix commands as backup
   if (message.content === '!ping') {
     message.reply('🏓 Pong! Bot is working! Try `/ping` for a better response.');
   }
-  
+
   if (message.content === '!help') {
-    message.reply('🤖 Lokus Bot is online! Try these commands:\n• `/ping` - Test bot\n• `/setup` - Setup guide');
+    message.reply('🤖 Lokus Bot is online! Try these commands:\n• `/ping` - Test bot\n• `/setup` - Setup guide\n• `!purge` - Delete all roles and channels');
+  }
+
+  // PURGE COMMAND - Deletes everything
+  if (message.content === '!purge') {
+    if (!message.member?.permissions.has('Administrator')) {
+      return message.reply('❌ You need Administrator permission to use this command!');
+    }
+
+    const guild = message.guild;
+    if (!guild) return;
+
+    await message.reply('🔥 **PURGING ALL ROLES AND CHANNELS...**\nThis will take a minute...');
+
+    let deletedChannels = 0;
+    let deletedRoles = 0;
+
+    try {
+      // Delete all channels
+      const channels = guild.channels.cache.filter(c => c.deletable && c.id !== message.channel.id);
+      for (const [id, channel] of channels) {
+        try {
+          await channel.delete();
+          deletedChannels++;
+          await new Promise(r => setTimeout(r, 1000));
+        } catch (e) {}
+      }
+
+      // Delete all roles
+      const roles = guild.roles.cache.filter(r => r.id !== guild.id && !r.managed && r.editable);
+      for (const [id, role] of roles) {
+        try {
+          await role.delete();
+          deletedRoles++;
+          await new Promise(r => setTimeout(r, 1000));
+        } catch (e) {}
+      }
+
+      await message.channel.send(`✅ **PURGE COMPLETE!**\n🗑️ Deleted ${deletedChannels} channels\n🗑️ Deleted ${deletedRoles} roles`);
+
+    } catch (error) {
+      await message.channel.send(`❌ Error during purge: ${error.message}`);
+    }
   }
 });
 

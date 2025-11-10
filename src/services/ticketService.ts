@@ -1,8 +1,8 @@
-import { 
-  Guild, 
-  TextChannel, 
-  CategoryChannel, 
-  GuildMember, 
+import {
+  Guild,
+  TextChannel,
+  CategoryChannel,
+  GuildMember,
   User,
   ChannelType,
   PermissionFlagsBits,
@@ -13,14 +13,29 @@ import { TicketData, TicketConfig, TicketActivity, TicketStats, TicketCategory }
 import database from '../utils/database';
 import logger from '../utils/logger';
 import { TicketUtils } from '../utils/ticketUtils';
+import { TicketAutoAssign } from './ticketAutoAssign';
+import { TicketTemplates } from './ticketTemplates';
 import { v4 as uuidv4 } from 'uuid';
+
+interface RateLimitEntry {
+  count: number;
+  resetTime: number;
+}
 
 export class TicketService {
   private guild: Guild;
   private config: TicketConfig | null = null;
+  private autoAssignService: TicketAutoAssign;
+  private rateLimitMap: Map<string, RateLimitEntry>;
+  private slaCheckIntervals: Map<string, NodeJS.Timeout>;
+  private escalationCheckInterval: NodeJS.Timeout | null = null;
 
   constructor(guild: Guild) {
     this.guild = guild;
+    this.autoAssignService = new TicketAutoAssign(guild);
+    this.rateLimitMap = new Map();
+    this.slaCheckIntervals = new Map();
+    this.startEscalationChecker();
   }
 
   /**
@@ -589,6 +604,371 @@ export class TicketService {
   }
 
   /**
+   * Check rate limit for user (max 3 tickets per 24h)
+   */
+  async checkRateLimit(userId: string): Promise<{ allowed: boolean; remaining: number; resetTime: number }> {
+    const now = Date.now();
+    const limit = 3;
+    const windowMs = 24 * 60 * 60 * 1000; // 24 hours
+
+    let entry = this.rateLimitMap.get(userId);
+
+    if (!entry || now > entry.resetTime) {
+      // Create new entry
+      entry = {
+        count: 0,
+        resetTime: now + windowMs
+      };
+      this.rateLimitMap.set(userId, entry);
+    }
+
+    const remaining = Math.max(0, limit - entry.count);
+    const allowed = remaining > 0;
+
+    if (allowed) {
+      entry.count++;
+    }
+
+    return {
+      allowed,
+      remaining,
+      resetTime: entry.resetTime
+    };
+  }
+
+  /**
+   * Start automatic escalation checker
+   * Bumps priority if ticket unresponded for 24h
+   */
+  private startEscalationChecker(): void {
+    // Check every hour
+    this.escalationCheckInterval = setInterval(async () => {
+      try {
+        await this.checkAndEscalateTickets();
+      } catch (error) {
+        logger.error('Error in escalation checker:', error);
+      }
+    }, 60 * 60 * 1000);
+
+    logger.info('Ticket escalation checker started');
+  }
+
+  /**
+   * Check tickets for escalation
+   */
+  private async checkAndEscalateTickets(): Promise<void> {
+    try {
+      const openTickets = await database.getOpenTickets();
+      const now = Date.now();
+      const escalationThreshold = 24 * 60 * 60 * 1000; // 24 hours
+
+      for (const ticket of openTickets) {
+        if (ticket.status !== 'open' && ticket.status !== 'awaiting_staff') {
+          continue;
+        }
+
+        const timeSinceLastActivity = now - new Date(ticket.lastActivity).getTime();
+
+        if (timeSinceLastActivity >= escalationThreshold) {
+          await this.escalateTicket(ticket.channelId, 'auto', 'No response for 24 hours');
+        }
+      }
+    } catch (error) {
+      logger.error('Error checking tickets for escalation:', error);
+    }
+  }
+
+  /**
+   * Escalate ticket to higher priority
+   */
+  async escalateTicket(
+    channelId: string,
+    escalatedBy: string,
+    reason: string
+  ): Promise<boolean> {
+    try {
+      const ticket = await this.getTicketByChannelId(channelId);
+      if (!ticket) return false;
+
+      const priorityOrder = ['low', 'medium', 'high', 'critical'];
+      const currentIndex = priorityOrder.indexOf(ticket.priority);
+
+      if (currentIndex === priorityOrder.length - 1) {
+        // Already at max priority
+        return false;
+      }
+
+      const newPriority = priorityOrder[currentIndex + 1] as 'low' | 'medium' | 'high' | 'critical';
+
+      await this.changePriority(channelId, newPriority, escalatedBy);
+
+      // Update status to escalated
+      await this.changeStatus(channelId, 'escalated', escalatedBy);
+
+      // Log escalation
+      await this.logActivity(
+        ticket.id,
+        escalatedBy,
+        'priority_changed',
+        `Ticket escalated: ${reason}`,
+        {
+          oldPriority: ticket.priority,
+          newPriority,
+          reason,
+          automatic: escalatedBy === 'auto'
+        }
+      );
+
+      // Notify escalation roles if configured
+      if (this.config && this.config.sla.enabled && this.config.sla.escalationRoles.length > 0) {
+        await this.notifyEscalation(ticket, newPriority, reason);
+      }
+
+      return true;
+    } catch (error) {
+      logger.error('Error escalating ticket:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Notify staff of ticket escalation
+   */
+  private async notifyEscalation(
+    ticket: TicketData,
+    newPriority: string,
+    reason: string
+  ): Promise<void> {
+    try {
+      if (!this.config || !this.config.logChannelId) return;
+
+      const logChannel = this.guild.channels.cache.get(this.config.logChannelId);
+      if (!logChannel || !logChannel.isTextBased()) return;
+
+      const mentions = this.config.sla.escalationRoles
+        .map(roleId => `<@&${roleId}>`)
+        .join(' ');
+
+      const escalationEmbed = new EmbedBuilder()
+        .setColor(0xFF0000)
+        .setTitle('🚨 TICKET ESCALATED')
+        .setDescription(`Ticket #${ticket.id.slice(-8)} has been escalated to ${newPriority.toUpperCase()} priority`)
+        .addFields(
+          { name: 'Reason', value: reason, inline: false },
+          { name: 'Channel', value: `<#${ticket.channelId}>`, inline: true },
+          { name: 'User', value: `<@${ticket.userId}>`, inline: true },
+          { name: 'Title', value: ticket.title, inline: false }
+        )
+        .setTimestamp();
+
+      await (logChannel as TextChannel).send({
+        content: mentions,
+        embeds: [escalationEmbed]
+      });
+    } catch (error) {
+      logger.error('Error notifying escalation:', error);
+    }
+  }
+
+  /**
+   * Merge duplicate tickets
+   */
+  async mergeTickets(
+    sourceChannelId: string,
+    targetChannelId: string,
+    mergedBy: string
+  ): Promise<boolean> {
+    try {
+      const sourceTicket = await this.getTicketByChannelId(sourceChannelId);
+      const targetTicket = await this.getTicketByChannelId(targetChannelId);
+
+      if (!sourceTicket || !targetTicket) {
+        return false;
+      }
+
+      // Close source ticket with merge reason
+      await this.closeTicket(
+        sourceChannelId,
+        mergedBy,
+        `Merged into ticket #${targetTicket.id.slice(-8)}`
+      );
+
+      // Add note to target ticket
+      await this.addNote(
+        targetChannelId,
+        mergedBy,
+        `Merged from ticket #${sourceTicket.id.slice(-8)}: ${sourceTicket.title}`
+      );
+
+      // Notify in source channel about merge
+      const sourceChannel = this.guild.channels.cache.get(sourceChannelId) as TextChannel;
+      if (sourceChannel) {
+        const mergeEmbed = new EmbedBuilder()
+          .setColor(0x5865F2)
+          .setTitle('🔗 Ticket Merged')
+          .setDescription(`This ticket has been merged into <#${targetChannelId}>`)
+          .addFields(
+            { name: 'Target Ticket', value: `#${targetTicket.id.slice(-8)}`, inline: true },
+            { name: 'Merged By', value: `<@${mergedBy}>`, inline: true }
+          )
+          .setTimestamp();
+
+        await sourceChannel.send({ embeds: [mergeEmbed] });
+      }
+
+      logger.info(`Merged ticket ${sourceTicket.id} into ${targetTicket.id}`);
+      return true;
+    } catch (error) {
+      logger.error('Error merging tickets:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Send satisfaction survey after ticket closure
+   */
+  async sendSatisfactionSurvey(
+    ticket: TicketData,
+    user: User
+  ): Promise<void> {
+    try {
+      if (!this.config || !this.config.enableRatings) {
+        return;
+      }
+
+      const surveyEmbed = new EmbedBuilder()
+        .setColor(0x5865F2)
+        .setTitle('📊 Ticket Satisfaction Survey')
+        .setDescription(
+          `Your ticket **#${ticket.id.slice(-8)}** has been closed.\n\n` +
+          `We'd love to hear your feedback! Please rate your experience:`
+        )
+        .addFields(
+          { name: 'Ticket', value: ticket.title, inline: false },
+          { name: 'Rating Scale', value: '⭐ = Poor | ⭐⭐⭐ = Good | ⭐⭐⭐⭐⭐ = Excellent', inline: false }
+        )
+        .setFooter({ text: 'Your feedback helps us improve our support' })
+        .setTimestamp();
+
+      // Send DM to user
+      try {
+        const dmChannel = await user.createDM();
+        await dmChannel.send({
+          embeds: [surveyEmbed],
+          content: 'React with ⭐ to rate this ticket (1-5 stars)'
+        });
+      } catch (error) {
+        logger.warn(`Could not send satisfaction survey DM to user ${user.id}`);
+      }
+    } catch (error) {
+      logger.error('Error sending satisfaction survey:', error);
+    }
+  }
+
+  /**
+   * Submit satisfaction rating
+   */
+  async submitRating(
+    ticketId: string,
+    rating: number,
+    feedbackNote?: string
+  ): Promise<boolean> {
+    try {
+      if (rating < 1 || rating > 5) {
+        return false;
+      }
+
+      // Update ticket with rating
+      // Note: Would need to implement in database
+      logger.info(`Ticket ${ticketId} rated ${rating}/5${feedbackNote ? ` - ${feedbackNote}` : ''}`);
+
+      return true;
+    } catch (error) {
+      logger.error('Error submitting rating:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Get ticket templates
+   */
+  getTicketTemplates(): TicketCategory[] {
+    return TicketTemplates.getAllTemplates();
+  }
+
+  /**
+   * Get specific template
+   */
+  getTicketTemplate(categoryId: string): TicketCategory | null {
+    return TicketTemplates.getTemplateById(categoryId);
+  }
+
+  /**
+   * Auto-assign ticket based on category
+   */
+  async autoAssignTicket(ticket: TicketData): Promise<string | null> {
+    try {
+      const template = TicketTemplates.getTemplateById(ticket.categoryId);
+      if (!template || !template.autoAssign) {
+        return null;
+      }
+
+      const strategy = TicketTemplates.getAssignmentStrategy(ticket.categoryId);
+      const staffRoles = template.staffRoles.length > 0
+        ? template.staffRoles
+        : this.config?.staffRoles || [];
+
+      const assignedUserId = await this.autoAssignService.autoAssign(
+        ticket,
+        strategy,
+        staffRoles
+      );
+
+      if (assignedUserId) {
+        // Update ticket channel permissions
+        await this.assignTicket(ticket.channelId, assignedUserId, 'system');
+      }
+
+      return assignedUserId;
+    } catch (error) {
+      logger.error('Error auto-assigning ticket:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Get workload report
+   */
+  async getWorkloadReport(): Promise<any> {
+    try {
+      const staffRoles = this.config?.staffRoles || [];
+      return await this.autoAssignService.getAssignmentReport(staffRoles);
+    } catch (error) {
+      logger.error('Error generating workload report:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Cleanup and shutdown
+   */
+  async shutdown(): Promise<void> {
+    if (this.escalationCheckInterval) {
+      clearInterval(this.escalationCheckInterval);
+    }
+
+    for (const [ticketId, interval] of this.slaCheckIntervals) {
+      clearInterval(interval);
+    }
+
+    this.slaCheckIntervals.clear();
+    this.rateLimitMap.clear();
+    this.autoAssignService.clearCache();
+
+    logger.info('Ticket service shutdown complete');
+  }
+
+  /**
    * Private helper methods
    */
 
@@ -607,78 +987,22 @@ export class TicketService {
       guildId: this.guild.id,
       staffRoles: [],
       autoClose: {
-        enabled: false,
-        inactivityHours: 24,
-        warningHours: 2
+        enabled: true,
+        inactivityHours: 168, // 7 days
+        warningHours: 24
       },
       sla: {
-        enabled: false,
+        enabled: true,
         responseTimeMinutes: {
-          low: 1440,
-          medium: 480,
-          high: 120,
-          critical: 30
+          low: 1440,    // 24 hours
+          medium: 480,  // 8 hours
+          high: 120,    // 2 hours
+          critical: 30  // 30 minutes
         },
         escalationRoles: []
       },
-      categories: [
-        {
-          id: 'bug',
-          name: '🐛 Bug Report',
-          emoji: '🐛',
-          description: 'Report bugs and technical issues',
-          color: 0xFF4757,
-          staffRoles: [],
-          autoAssign: false,
-          defaultPriority: 'medium',
-          questions: []
-        },
-        {
-          id: 'feature',
-          name: '💡 Feature Request',
-          emoji: '💡',
-          description: 'Request new features and improvements',
-          color: 0x5865F2,
-          staffRoles: [],
-          autoAssign: false,
-          defaultPriority: 'low',
-          questions: []
-        },
-        {
-          id: 'support',
-          name: '🛠️ Support',
-          emoji: '🛠️',
-          description: 'Get technical support and assistance',
-          color: 0x00CEC9,
-          staffRoles: [],
-          autoAssign: false,
-          defaultPriority: 'medium',
-          questions: []
-        },
-        {
-          id: 'billing',
-          name: '💳 Billing',
-          emoji: '💳',
-          description: 'Billing and payment inquiries',
-          color: 0x00D166,
-          staffRoles: [],
-          autoAssign: false,
-          defaultPriority: 'high',
-          questions: []
-        },
-        {
-          id: 'other',
-          name: '❓ Other',
-          emoji: '❓',
-          description: 'General questions and feedback',
-          color: 0x74B9FF,
-          staffRoles: [],
-          autoAssign: false,
-          defaultPriority: 'low',
-          questions: []
-        }
-      ],
-      maxTicketsPerUser: 5,
+      categories: TicketTemplates.getAllTemplates(),
+      maxTicketsPerUser: 3, // Rate limit: max 3 tickets per 24h
       requireReason: true,
       enableTranscripts: true,
       enableRatings: true

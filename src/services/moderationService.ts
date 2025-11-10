@@ -13,6 +13,9 @@ import {
 } from 'discord.js';
 import database from '../utils/database';
 import logger from '../utils/logger';
+import contentAnalyzer from './contentAnalyzer';
+import raidProtection from './raidProtection';
+import punishmentSystem from './punishmentSystem';
 
 export interface ModerationAction {
   type: 'warn' | 'timeout' | 'kick' | 'ban' | 'unban' | 'purge' | 'note';
@@ -290,7 +293,7 @@ export class ModerationService {
   }
 
   /**
-   * Auto-moderation message checker
+   * Auto-moderation message checker with AI integration
    */
   async checkMessage(message: Message): Promise<boolean> {
     if (!message.guild || message.author.bot) return false;
@@ -311,6 +314,31 @@ export class ModerationService {
     let violated = false;
     const violations: string[] = [];
 
+    // AI-POWERED CONTENT ANALYSIS (NEW)
+    try {
+      const analysisResult = await contentAnalyzer.analyzeContent(message);
+
+      if (!analysisResult.safe) {
+        violated = true;
+        violations.push(...analysisResult.violations);
+
+        logger.info('AI content analysis flagged message', {
+          userId: message.author.id,
+          violations: analysisResult.violations,
+          severity: analysisResult.severity,
+          confidence: analysisResult.confidence
+        });
+
+        // Apply progressive punishment based on AI analysis
+        if (analysisResult.suggestedAction !== 'none') {
+          await this.handleAIViolation(message, analysisResult);
+        }
+      }
+    } catch (error) {
+      logger.error('Error in AI content analysis:', error);
+    }
+
+    // LEGACY RULE-BASED CHECKS (Fallback)
     // Spam detection
     if (config.spamDetection.enabled) {
       violated = await this.checkSpam(message, config) || violated;
@@ -360,6 +388,77 @@ export class ModerationService {
     }
 
     return violated;
+  }
+
+  /**
+   * Handle violations detected by AI analysis with progressive punishment
+   */
+  private async handleAIViolation(message: Message, analysisResult: any): Promise<void> {
+    try {
+      const { severity, violations, suggestedAction, reasons } = analysisResult;
+
+      // Delete message if it's severe
+      if (severity === 'high' || severity === 'critical') {
+        try {
+          await message.delete();
+        } catch (error) {
+          logger.error('Failed to delete violating message:', error);
+        }
+      }
+
+      // Issue strike through punishment system
+      const violationType = violations.join(', ');
+      const reason = reasons.join('; ');
+
+      await punishmentSystem.issueStrike(
+        message.guild!,
+        message.author,
+        violationType,
+        `AI Moderation: ${reason}`,
+        message.client.user!.id,
+        severity,
+        {
+          messageId: message.id,
+          channelId: message.channelId,
+          aiConfidence: analysisResult.confidence,
+          suggestedAction
+        }
+      );
+
+      logger.info('AI violation handled', {
+        userId: message.author.id,
+        guildId: message.guild!.id,
+        severity,
+        violations
+      });
+
+    } catch (error) {
+      logger.error('Error handling AI violation:', error);
+    }
+  }
+
+  /**
+   * Track member join for raid detection
+   */
+  async trackMemberJoin(member: GuildMember): Promise<void> {
+    try {
+      await raidProtection.trackMemberJoin(member);
+    } catch (error) {
+      logger.error('Error tracking member join:', error);
+    }
+  }
+
+  /**
+   * Track message for raid spam detection
+   */
+  async trackMessageForRaid(message: Message): Promise<void> {
+    if (!message.guild) return;
+
+    try {
+      await raidProtection.trackMessage(message.guild.id, message.author.id, message.channelId);
+    } catch (error) {
+      logger.error('Error tracking message for raid:', error);
+    }
   }
 
   private async checkSpam(message: Message, config: AutomodConfig): Promise<boolean> {

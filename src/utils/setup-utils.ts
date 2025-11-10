@@ -1,552 +1,653 @@
-import { 
-  Guild, 
-  Role, 
-  GuildChannel, 
-  CommandInteraction, 
-  EmbedBuilder, 
-  ActionRowBuilder, 
-  ButtonBuilder, 
-  ButtonStyle, 
-  PermissionFlagsBits,
-  ChannelType,
-  ComponentType,
-  StringSelectMenuBuilder,
-  StringSelectMenuOptionBuilder
-} from 'discord.js';
+/**
+ * Setup Utilities
+ * Helper functions for the master setup command
+ */
 
-export interface SetupProgress {
-  currentStep: number;
-  totalSteps: number;
-  stepName: string;
-  completed: boolean;
-  errors: string[];
+import {
+  Guild,
+  Role,
+  GuildChannel,
+  CategoryChannel,
+  TextChannel,
+  VoiceChannel,
+  ChannelType,
+  PermissionFlagsBits,
+  OverwriteResolvable,
+  EmbedBuilder,
+} from 'discord.js';
+import { logger } from './logger';
+
+// ============================================================================
+// VALIDATION UTILITIES
+// ============================================================================
+
+/**
+ * Validates bot has necessary permissions for setup
+ */
+export async function validateBotPermissions(guild: Guild): Promise<{
+  valid: boolean;
+  missing: string[];
+  message: string;
+}> {
+  const botMember = guild.members.me;
+  if (!botMember) {
+    return {
+      valid: false,
+      missing: ['Bot not in guild'],
+      message: 'Bot is not a member of this guild'
+    };
+  }
+
+  const requiredPermissions = [
+    PermissionFlagsBits.ManageRoles,
+    PermissionFlagsBits.ManageChannels,
+    PermissionFlagsBits.ManageGuild,
+    PermissionFlagsBits.ViewChannel,
+    PermissionFlagsBits.SendMessages,
+    PermissionFlagsBits.ManageMessages,
+  ];
+
+  const missing: string[] = [];
+  const permissions = botMember.permissions;
+
+  for (const permission of requiredPermissions) {
+    if (!permissions.has(permission)) {
+      const permName = Object.entries(PermissionFlagsBits)
+        .find(([, value]) => value === permission)?.[0] || 'Unknown';
+      missing.push(permName);
+    }
+  }
+
+  if (missing.length > 0) {
+    return {
+      valid: false,
+      missing,
+      message: `Missing permissions: ${missing.join(', ')}`
+    };
+  }
+
+  return {
+    valid: true,
+    missing: [],
+    message: 'All required permissions are present'
+  };
 }
 
-export interface RollbackData {
-  createdRoles: string[];
-  createdChannels: string[];
-  modifiedPermissions: Array<{
+/**
+ * Checks if bot role is high enough in hierarchy
+ */
+export function validateRoleHierarchy(guild: Guild): {
+  valid: boolean;
+  message: string;
+  botPosition: number;
+  highestPosition: number;
+} {
+  const botMember = guild.members.me;
+  if (!botMember) {
+    return {
+      valid: false,
+      message: 'Bot not found in guild',
+      botPosition: 0,
+      highestPosition: 0
+    };
+  }
+
+  const botHighestRole = botMember.roles.highest;
+  const allRoles = guild.roles.cache.filter(r => r.name !== '@everyone');
+  const highestRole = allRoles.sort((a, b) => b.position - a.position).first();
+
+  if (!highestRole) {
+    return {
+      valid: true,
+      message: 'No roles to compare',
+      botPosition: botHighestRole.position,
+      highestPosition: 0
+    };
+  }
+
+  const valid = botHighestRole.position > highestRole.position;
+
+  return {
+    valid,
+    message: valid
+      ? 'Bot role position is sufficient'
+      : 'Bot role needs to be moved higher in the role list',
+    botPosition: botHighestRole.position,
+    highestPosition: highestRole.position
+  };
+}
+
+// ============================================================================
+// BACKUP UTILITIES
+// ============================================================================
+
+export interface ServerBackup {
+  guildId: string;
+  guildName: string;
+  timestamp: Date;
+  roles: Array<{
+    id: string;
+    name: string;
+    color: number;
+    hoist: boolean;
+    position: number;
+    permissions: string;
+  }>;
+  categories: Array<{
+    id: string;
+    name: string;
+    position: number;
+  }>;
+  channels: Array<{
+    id: string;
+    name: string;
+    type: string;
+    categoryId?: string;
+    topic?: string;
+    position: number;
+  }>;
+  permissions: Array<{
     channelId: string;
-    permissions: any[];
+    roleId: string;
+    allow: string;
+    deny: string;
   }>;
 }
 
-export class SetupManager {
-  private guild: Guild;
-  private interaction: CommandInteraction;
-  private progress: SetupProgress;
-  private rollbackData: RollbackData;
+/**
+ * Creates a backup of current server structure
+ */
+export async function createServerBackup(guild: Guild): Promise<ServerBackup> {
+  logger.info(`Creating backup for guild: ${guild.name}`);
 
-  constructor(guild: Guild, interaction: CommandInteraction) {
-    this.guild = guild;
-    this.interaction = interaction;
-    this.progress = {
-      currentStep: 0,
-      totalSteps: 0,
-      stepName: '',
-      completed: false,
-      errors: []
-    };
-    this.rollbackData = {
-      createdRoles: [],
-      createdChannels: [],
-      modifiedPermissions: []
-    };
-  }
+  const backup: ServerBackup = {
+    guildId: guild.id,
+    guildName: guild.name,
+    timestamp: new Date(),
+    roles: [],
+    categories: [],
+    channels: [],
+    permissions: []
+  };
 
-  async updateProgress(stepName: string, totalSteps?: number): Promise<void> {
-    if (totalSteps) this.progress.totalSteps = totalSteps;
-    this.progress.currentStep++;
-    this.progress.stepName = stepName;
-
-    const embed = new EmbedBuilder()
-      .setColor(0x7289DA)
-      .setTitle('🔧 Server Setup in Progress')
-      .setDescription(`**Step ${this.progress.currentStep}/${this.progress.totalSteps}:** ${stepName}`)
-      .addFields(
-        { name: 'Progress', value: this.createProgressBar(), inline: false },
-        { name: 'Status', value: '⚙️ Working...', inline: true }
-      )
-      .setTimestamp();
-
-    try {
-      await this.interaction.editReply({ embeds: [embed] });
-    } catch (error) {
-      console.error('Failed to update progress:', error);
+  // Backup roles
+  for (const role of guild.roles.cache.values()) {
+    if (role.name !== '@everyone' && !role.managed) {
+      backup.roles.push({
+        id: role.id,
+        name: role.name,
+        color: role.color,
+        hoist: role.hoist,
+        position: role.position,
+        permissions: role.permissions.bitfield.toString()
+      });
     }
   }
 
-  private createProgressBar(): string {
-    const total = 20;
-    const filled = Math.round((this.progress.currentStep / this.progress.totalSteps) * total);
-    const empty = total - filled;
-    const percentage = Math.round((this.progress.currentStep / this.progress.totalSteps) * 100);
-    
-    return `[${'█'.repeat(filled)}${'░'.repeat(empty)}] ${percentage}%`;
-  }
-
-  async confirmAction(
-    title: string,
-    description: string,
-    warning?: string
-  ): Promise<boolean> {
-    const embed = new EmbedBuilder()
-      .setColor(0xFFAA00)
-      .setTitle(`⚠️ ${title}`)
-      .setDescription(description);
-
-    if (warning) {
-      embed.addFields({ name: '🚨 Warning', value: warning, inline: false });
-    }
-
-    const row = new ActionRowBuilder<ButtonBuilder>()
-      .addComponents(
-        new ButtonBuilder()
-          .setCustomId('confirm_action')
-          .setLabel('✅ Confirm')
-          .setStyle(ButtonStyle.Success),
-        new ButtonBuilder()
-          .setCustomId('cancel_action')
-          .setLabel('❌ Cancel')
-          .setStyle(ButtonStyle.Danger)
-      );
-
-    await this.interaction.editReply({ embeds: [embed], components: [row] });
-
-    try {
-      const confirmation = await this.interaction.followUp({
-        content: 'Waiting for confirmation...',
-        ephemeral: true
+  // Backup channels and categories
+  for (const channel of guild.channels.cache.values()) {
+    if (channel.type === ChannelType.GuildCategory) {
+      backup.categories.push({
+        id: channel.id,
+        name: channel.name,
+        position: channel.position
       });
+    } else {
+      const channelData: any = {
+        id: channel.id,
+        name: channel.name,
+        type: ChannelType[channel.type],
+        position: channel.position
+      };
 
-      const collector = confirmation.createMessageComponentCollector({
-        componentType: ComponentType.Button,
-        time: 30000,
-        filter: (i) => i.user.id === this.interaction.user.id
-      });
+      if (channel.parentId) {
+        channelData.categoryId = channel.parentId;
+      }
 
-      return new Promise((resolve) => {
-        collector.on('collect', async (i) => {
-          if (i.customId === 'confirm_action') {
-            await i.update({ content: '✅ Confirmed! Proceeding...', components: [] });
-            resolve(true);
-          } else {
-            await i.update({ content: '❌ Action cancelled.', components: [] });
-            resolve(false);
-          }
-        });
+      if ('topic' in channel && channel.topic) {
+        channelData.topic = channel.topic;
+      }
 
-        collector.on('end', (collected) => {
-          if (collected.size === 0) {
-            resolve(false);
-          }
-        });
-      });
-    } catch (error) {
-      console.error('Confirmation error:', error);
-      return false;
-    }
-  }
+      backup.channels.push(channelData);
 
-  async selectOptions<T>(
-    title: string,
-    description: string,
-    options: Array<{ label: string; value: T; description?: string }>
-  ): Promise<T[]> {
-    const selectMenu = new StringSelectMenuBuilder()
-      .setCustomId('select_options')
-      .setPlaceholder('Select options...')
-      .setMinValues(0)
-      .setMaxValues(options.length)
-      .addOptions(
-        options.map((option, index) =>
-          new StringSelectMenuOptionBuilder()
-            .setLabel(option.label)
-            .setValue(index.toString())
-            .setDescription(option.description || option.label)
-        )
-      );
-
-    const row = new ActionRowBuilder<StringSelectMenuBuilder>()
-      .addComponents(selectMenu);
-
-    const embed = new EmbedBuilder()
-      .setColor(0x7289DA)
-      .setTitle(title)
-      .setDescription(description);
-
-    await this.interaction.editReply({ embeds: [embed], components: [row] });
-
-    try {
-      const response = await this.interaction.followUp({
-        content: 'Make your selections...',
-        ephemeral: true
-      });
-
-      const collector = response.createMessageComponentCollector({
-        componentType: ComponentType.StringSelect,
-        time: 60000,
-        filter: (i) => i.user.id === this.interaction.user.id
-      });
-
-      return new Promise((resolve) => {
-        collector.on('collect', async (i) => {
-          const selectedIndices = i.values.map(v => parseInt(v));
-          const selectedOptions = selectedIndices.map(index => options[index].value);
-          
-          await i.update({ 
-            content: `✅ Selected ${selectedOptions.length} option(s)`, 
-            components: [] 
+      // Backup permissions
+      if ('permissionOverwrites' in channel) {
+        for (const overwrite of (channel as any).permissionOverwrites.cache.values()) {
+          backup.permissions.push({
+            channelId: channel.id,
+            roleId: overwrite.id,
+            allow: overwrite.allow.bitfield.toString(),
+            deny: overwrite.deny.bitfield.toString()
           });
-          
-          resolve(selectedOptions);
-        });
-
-        collector.on('end', (collected) => {
-          if (collected.size === 0) {
-            resolve([]);
-          }
-        });
-      });
-    } catch (error) {
-      console.error('Selection error:', error);
-      return [];
-    }
-  }
-
-  async safeRoleCreate(roleData: {
-    name: string;
-    color?: number;
-    hoist?: boolean;
-    mentionable?: boolean;
-    permissions?: string[];
-    reason?: string;
-  }): Promise<Role | null> {
-    try {
-      // Check if role already exists
-      const existingRole = this.guild.roles.cache.find(role => role.name === roleData.name);
-      if (existingRole) {
-        console.log(`Role "${roleData.name}" already exists, skipping...`);
-        return existingRole;
-      }
-
-      const role = await this.guild.roles.create({
-        name: roleData.name,
-        color: roleData.color,
-        hoist: roleData.hoist || false,
-        mentionable: roleData.mentionable || false,
-        permissions: roleData.permissions as any || [],
-        reason: roleData.reason || 'Automated server setup'
-      });
-
-      this.rollbackData.createdRoles.push(role.id);
-      return role;
-    } catch (error) {
-      this.progress.errors.push(`Failed to create role "${roleData.name}": ${error}`);
-      console.error(`Failed to create role "${roleData.name}":`, error);
-      return null;
-    }
-  }
-
-  async safeChannelCreate(channelData: {
-    name: string;
-    type: ChannelType;
-    parent?: string;
-    topic?: string;
-    reason?: string;
-    permissions?: any[];
-  }): Promise<GuildChannel | null> {
-    try {
-      // Check if channel already exists
-      const existingChannel = this.guild.channels.cache.find(
-        channel => channel.name === channelData.name && channel.type === channelData.type
-      );
-      if (existingChannel) {
-        console.log(`Channel "${channelData.name}" already exists, skipping...`);
-        return existingChannel;
-      }
-
-      const channel = await this.guild.channels.create({
-        name: channelData.name,
-        type: channelData.type,
-        parent: channelData.parent,
-        topic: channelData.topic,
-        reason: channelData.reason || 'Automated server setup',
-        permissionOverwrites: channelData.permissions
-      });
-
-      this.rollbackData.createdChannels.push(channel.id);
-      return channel;
-    } catch (error) {
-      this.progress.errors.push(`Failed to create channel "${channelData.name}": ${error}`);
-      console.error(`Failed to create channel "${channelData.name}":`, error);
-      return null;
-    }
-  }
-
-  async rollback(): Promise<void> {
-    const embed = new EmbedBuilder()
-      .setColor(0xFF0000)
-      .setTitle('🔄 Rolling Back Changes')
-      .setDescription('Undoing all changes made during setup...');
-
-    await this.interaction.editReply({ embeds: [embed], components: [] });
-
-    try {
-      // Delete created channels
-      for (const channelId of this.rollbackData.createdChannels) {
-        try {
-          const channel = this.guild.channels.cache.get(channelId);
-          if (channel) await channel.delete('Setup rollback');
-        } catch (error) {
-          console.error(`Failed to delete channel ${channelId}:`, error);
         }
       }
+    }
+  }
 
-      // Delete created roles
-      for (const roleId of this.rollbackData.createdRoles) {
-        try {
-          const role = this.guild.roles.cache.get(roleId);
-          if (role) await role.delete('Setup rollback');
-        } catch (error) {
-          console.error(`Failed to delete role ${roleId}:`, error);
-        }
+  logger.info(`Backup created: ${backup.roles.length} roles, ${backup.categories.length} categories, ${backup.channels.length} channels`);
+  return backup;
+}
+
+/**
+ * Saves backup to JSON file
+ */
+export function saveBackupToFile(backup: ServerBackup): string {
+  const fs = require('fs');
+  const path = require('path');
+
+  const backupDir = path.join(process.cwd(), 'backups');
+  if (!fs.existsSync(backupDir)) {
+    fs.mkdirSync(backupDir, { recursive: true });
+  }
+
+  const filename = `backup_${backup.guildId}_${Date.now()}.json`;
+  const filepath = path.join(backupDir, filename);
+
+  fs.writeFileSync(filepath, JSON.stringify(backup, null, 2));
+  logger.info(`Backup saved to: ${filepath}`);
+
+  return filepath;
+}
+
+// ============================================================================
+// CLEANUP UTILITIES
+// ============================================================================
+
+export interface CleanupResults {
+  deletedRoles: number;
+  deletedCategories: number;
+  deletedChannels: number;
+  preservedRoles: number;
+  preservedChannels: number;
+  errors: string[];
+}
+
+/**
+ * Performs cleanup of server structures
+ */
+export async function cleanupServer(
+  guild: Guild,
+  options: {
+    preserveRoles?: string[];
+    preserveChannels?: string[];
+    dryRun?: boolean;
+  } = {}
+): Promise<CleanupResults> {
+  const results: CleanupResults = {
+    deletedRoles: 0,
+    deletedCategories: 0,
+    deletedChannels: 0,
+    preservedRoles: 0,
+    preservedChannels: 0,
+    errors: []
+  };
+
+  logger.info(`Starting cleanup for guild: ${guild.name} (Dry run: ${options.dryRun || false})`);
+
+  // Delete roles
+  const rolesToDelete = guild.roles.cache.filter(role =>
+    role.name !== '@everyone' &&
+    !role.managed &&
+    !options.preserveRoles?.includes(role.name)
+  );
+
+  for (const role of rolesToDelete.values()) {
+    try {
+      if (!options.dryRun) {
+        await role.delete('Server setup cleanup');
       }
+      results.deletedRoles++;
+      logger.info(`  Deleted role: ${role.name}`);
+    } catch (error: any) {
+      results.errors.push(`Failed to delete role ${role.name}: ${error.message}`);
+      logger.error(`Failed to delete role ${role.name}:`, error);
+    }
+  }
 
-      const rollbackEmbed = new EmbedBuilder()
-        .setColor(0x28A745)
-        .setTitle('✅ Rollback Complete')
-        .setDescription('All changes have been successfully undone.')
-        .addFields(
-          { name: 'Deleted Channels', value: this.rollbackData.createdChannels.length.toString(), inline: true },
-          { name: 'Deleted Roles', value: this.rollbackData.createdRoles.length.toString(), inline: true }
-        );
+  results.preservedRoles = guild.roles.cache.size - results.deletedRoles;
 
-      await this.interaction.editReply({ embeds: [rollbackEmbed] });
+  // Delete channels (non-category first)
+  const channelsToDelete = guild.channels.cache.filter(channel =>
+    channel.type !== ChannelType.GuildCategory &&
+    !options.preserveChannels?.includes(channel.name)
+  );
+
+  for (const channel of channelsToDelete.values()) {
+    try {
+      if (!options.dryRun) {
+        await channel.delete('Server setup cleanup');
+      }
+      results.deletedChannels++;
+      logger.info(`  Deleted channel: ${channel.name}`);
+    } catch (error: any) {
+      results.errors.push(`Failed to delete channel ${channel.name}: ${error.message}`);
+      logger.error(`Failed to delete channel ${channel.name}:`, error);
+    }
+  }
+
+  // Delete categories last
+  const categoriesToDelete = guild.channels.cache.filter(channel =>
+    channel.type === ChannelType.GuildCategory
+  );
+
+  for (const category of categoriesToDelete.values()) {
+    try {
+      if (!options.dryRun) {
+        await category.delete('Server setup cleanup');
+      }
+      results.deletedCategories++;
+      logger.info(`  Deleted category: ${category.name}`);
+    } catch (error: any) {
+      results.errors.push(`Failed to delete category ${category.name}: ${error.message}`);
+      logger.error(`Failed to delete category ${category.name}:`, error);
+    }
+  }
+
+  results.preservedChannels = guild.channels.cache.size - results.deletedChannels - results.deletedCategories;
+
+  logger.info(`Cleanup complete: ${results.deletedRoles} roles, ${results.deletedCategories} categories, ${results.deletedChannels} channels deleted`);
+  return results;
+}
+
+// ============================================================================
+// VERIFICATION UTILITIES
+// ============================================================================
+
+export interface VerificationResults {
+  allRolesCreated: boolean;
+  allCategoriesCreated: boolean;
+  allChannelsCreated: boolean;
+  permissionsConfigured: boolean;
+  missingRoles: string[];
+  missingCategories: string[];
+  missingChannels: string[];
+  warnings: string[];
+}
+
+/**
+ * Verifies setup was successful
+ */
+export async function verifySetup(
+  guild: Guild,
+  expectedStructure: {
+    roles: string[];
+    categories: string[];
+    channels: string[];
+  }
+): Promise<VerificationResults> {
+  const results: VerificationResults = {
+    allRolesCreated: false,
+    allCategoriesCreated: false,
+    allChannelsCreated: false,
+    permissionsConfigured: false,
+    missingRoles: [],
+    missingCategories: [],
+    missingChannels: [],
+    warnings: []
+  };
+
+  logger.info(`Verifying setup for guild: ${guild.name}`);
+
+  // Check roles
+  for (const roleName of expectedStructure.roles) {
+    const role = guild.roles.cache.find(r => r.name === roleName);
+    if (!role) {
+      results.missingRoles.push(roleName);
+    }
+  }
+  results.allRolesCreated = results.missingRoles.length === 0;
+
+  // Check categories
+  for (const categoryName of expectedStructure.categories) {
+    const category = guild.channels.cache.find(
+      c => c.name === categoryName && c.type === ChannelType.GuildCategory
+    );
+    if (!category) {
+      results.missingCategories.push(categoryName);
+    }
+  }
+  results.allCategoriesCreated = results.missingCategories.length === 0;
+
+  // Check channels
+  for (const channelName of expectedStructure.channels) {
+    const channel = guild.channels.cache.find(c => c.name === channelName);
+    if (!channel) {
+      results.missingChannels.push(channelName);
+    }
+  }
+  results.allChannelsCreated = results.missingChannels.length === 0;
+
+  // Check permissions (basic check)
+  const staffCategory = guild.channels.cache.find(
+    c => c.name.includes('STAFF') && c.type === ChannelType.GuildCategory
+  );
+
+  if (staffCategory && 'permissionOverwrites' in staffCategory) {
+    const everyoneOverwrite = (staffCategory as any).permissionOverwrites.cache.find(
+      (o: any) => o.id === guild.roles.everyone.id
+    );
+    results.permissionsConfigured = everyoneOverwrite?.deny.has(PermissionFlagsBits.ViewChannel) || false;
+  }
+
+  logger.info(`Verification complete. Roles: ${results.allRolesCreated}, Categories: ${results.allCategoriesCreated}, Channels: ${results.allChannelsCreated}`);
+  return results;
+}
+
+// ============================================================================
+// PROGRESS BAR UTILITIES
+// ============================================================================
+
+/**
+ * Creates a visual progress bar
+ */
+export function createProgressBar(current: number, total: number, length: number = 30): string {
+  const percentage = Math.min(100, Math.max(0, (current / total) * 100));
+  const filled = Math.floor((percentage / 100) * length);
+  const empty = length - filled;
+  return `[${'█'.repeat(filled)}${'░'.repeat(empty)}] ${Math.round(percentage)}%`;
+}
+
+/**
+ * Formats time duration
+ */
+export function formatDuration(seconds: number): string {
+  if (seconds < 60) {
+    return `${seconds}s`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  const remainingSeconds = seconds % 60;
+  return `${minutes}m ${remainingSeconds}s`;
+}
+
+/**
+ * Calculates estimated time remaining
+ */
+export function calculateETA(
+  completedSteps: number,
+  totalSteps: number,
+  elapsedTime: number
+): number {
+  if (completedSteps === 0) return 0;
+  const timePerStep = elapsedTime / completedSteps;
+  const remainingSteps = totalSteps - completedSteps;
+  return Math.ceil(timePerStep * remainingSteps);
+}
+
+// ============================================================================
+// ERROR HANDLING UTILITIES
+// ============================================================================
+
+/**
+ * Wraps async function with retry logic
+ */
+export async function withRetry<T>(
+  fn: () => Promise<T>,
+  options: {
+    maxRetries?: number;
+    delayMs?: number;
+    onRetry?: (attempt: number, error: any) => void;
+  } = {}
+): Promise<T> {
+  const maxRetries = options.maxRetries || 3;
+  const delayMs = options.delayMs || 1000;
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
     } catch (error) {
-      console.error('Rollback failed:', error);
-      const errorEmbed = new EmbedBuilder()
-        .setColor(0xFF0000)
-        .setTitle('❌ Rollback Failed')
-        .setDescription('Some changes could not be undone. Please manually review the server.');
+      if (attempt === maxRetries) {
+        throw error;
+      }
 
-      await this.interaction.editReply({ embeds: [errorEmbed] });
+      if (options.onRetry) {
+        options.onRetry(attempt, error);
+      }
+
+      logger.warn(`Attempt ${attempt} failed, retrying in ${delayMs}ms...`, error);
+      await delay(delayMs);
     }
   }
 
-  async completeSetup(successMessage: string, additionalFields?: Array<{name: string, value: string, inline?: boolean}>): Promise<void> {
-    this.progress.completed = true;
+  throw new Error('Max retries exceeded');
+}
 
-    const embed = new EmbedBuilder()
-      .setColor(0x28A745)
-      .setTitle('✅ Setup Complete!')
-      .setDescription(successMessage)
-      .addFields(
-        { name: 'Steps Completed', value: `${this.progress.totalSteps}/${this.progress.totalSteps}`, inline: true },
-        { name: 'Status', value: '✅ Success', inline: true },
-        ...(additionalFields || [])
-      )
-      .setTimestamp();
+/**
+ * Delay helper
+ */
+export function delay(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
-    if (this.progress.errors.length > 0) {
-      embed.addFields({
-        name: '⚠️ Warnings',
-        value: this.progress.errors.slice(0, 5).join('\n') + 
-               (this.progress.errors.length > 5 ? `\n... and ${this.progress.errors.length - 5} more` : ''),
-        inline: false
+/**
+ * Rate limit helper
+ */
+export class RateLimiter {
+  private queue: Array<() => Promise<any>> = [];
+  private processing = false;
+  private delayMs: number;
+
+  constructor(delayMs: number = 500) {
+    this.delayMs = delayMs;
+  }
+
+  async add<T>(fn: () => Promise<T>): Promise<T> {
+    return new Promise((resolve, reject) => {
+      this.queue.push(async () => {
+        try {
+          const result = await fn();
+          resolve(result);
+        } catch (error) {
+          reject(error);
+        }
       });
-    }
 
-    await this.interaction.editReply({ embeds: [embed], components: [] });
+      if (!this.processing) {
+        this.process();
+      }
+    });
   }
 
-  async handleError(error: Error, stepName: string): Promise<void> {
-    this.progress.errors.push(`${stepName}: ${error.message}`);
-    console.error(`Setup error in ${stepName}:`, error);
+  private async process(): Promise<void> {
+    this.processing = true;
 
-    const embed = new EmbedBuilder()
-      .setColor(0xFF0000)
-      .setTitle('❌ Setup Error')
-      .setDescription(`An error occurred during: **${stepName}**`)
-      .addFields(
-        { name: 'Error', value: error.message.slice(0, 1000), inline: false },
-        { name: 'Options', value: '• Try again\n• Skip this step\n• Cancel setup', inline: false }
-      );
-
-    const row = new ActionRowBuilder<ButtonBuilder>()
-      .addComponents(
-        new ButtonBuilder()
-          .setCustomId('retry_step')
-          .setLabel('🔄 Retry')
-          .setStyle(ButtonStyle.Primary),
-        new ButtonBuilder()
-          .setCustomId('skip_step')
-          .setLabel('⏭️ Skip')
-          .setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
-          .setCustomId('cancel_setup')
-          .setLabel('❌ Cancel & Rollback')
-          .setStyle(ButtonStyle.Danger)
-      );
-
-    await this.interaction.editReply({ embeds: [embed], components: [row] });
-  }
-
-  // Utility function to check if the bot has required permissions
-  async checkPermissions(requiredPermissions: bigint[]): Promise<{ hasPermission: boolean; missing: string[] }> {
-    const botMember = this.guild.members.me;
-    if (!botMember) {
-      return { hasPermission: false, missing: ['Bot not found in guild'] };
-    }
-
-    const missing: string[] = [];
-    
-    for (const permission of requiredPermissions) {
-      if (!botMember.permissions.has(permission)) {
-        const permissionName = Object.entries(PermissionFlagsBits)
-          .find(([, value]) => value === permission)?.[0] || 'Unknown Permission';
-        missing.push(permissionName);
+    while (this.queue.length > 0) {
+      const fn = this.queue.shift();
+      if (fn) {
+        await fn();
+        await delay(this.delayMs);
       }
     }
 
-    return {
-      hasPermission: missing.length === 0,
-      missing
-    };
-  }
-
-  // Get setup progress for status tracking
-  getProgress(): SetupProgress {
-    return { ...this.progress };
-  }
-
-  // Get rollback data for debugging
-  getRollbackData(): RollbackData {
-    return { ...this.rollbackData };
+    this.processing = false;
   }
 }
 
-// Utility functions for role and channel management
-export const RoleHierarchy = {
-  // Admin roles (highest to lowest)
-  ADMIN: ['Owner', 'Admin', 'Moderator'],
-  
-  // Development team
-  DEVELOPMENT: [
-    'Core Developer',
-    'Rust Developer', 
-    'Frontend Developer',
-    'Plugin Developer',
-    'Documentation Team'
-  ],
-  
-  // Community roles
-  COMMUNITY: [
-    'Beta Tester',
-    'Helper', 
-    'Contributor',
-    'Bug Hunter',
-    'Feature Suggester'
-  ],
-  
-  // User tiers
-  USER_TIERS: ['Pro User', 'Active User', 'New User'],
-  
-  // Special roles
-  SPECIAL: [
-    'Sponsor',
-    'Content Creator',
-    'GitHub User',
-    'Developer',
-    'Designer'
-  ],
-  
-  // Utility roles
-  UTILITY: ['Muted', 'Bot']
-};
+// ============================================================================
+// LOGGING UTILITIES
+// ============================================================================
 
-export const ChannelCategories = {
-  WELCOME: {
-    name: '🏠 WELCOME & INFO',
-    channels: [
-      { name: 'welcome', type: ChannelType.GuildText },
-      { name: 'announcements', type: ChannelType.GuildText },
-      { name: 'rules', type: ChannelType.GuildText },
-      { name: 'server-info', type: ChannelType.GuildText }
-    ]
-  },
-  GENERAL: {
-    name: '💬 GENERAL DISCUSSION',
-    channels: [
-      { name: 'general', type: ChannelType.GuildText },
-      { name: 'introductions', type: ChannelType.GuildText },
-      { name: 'off-topic', type: ChannelType.GuildText },
-      { name: 'feedback', type: ChannelType.GuildText }
-    ]
-  },
-  DEVELOPMENT: {
-    name: '🛠 DEVELOPMENT & SUPPORT',
-    channels: [
-      { name: 'bug-reports', type: ChannelType.GuildText },
-      { name: 'feature-requests', type: ChannelType.GuildText },
-      { name: 'tech-support', type: ChannelType.GuildText },
-      { name: 'installation-help', type: ChannelType.GuildText }
-    ]
-  },
-  CONTRIBUTORS: {
-    name: '👨‍💻 CONTRIBUTORS',
-    channels: [
-      { name: 'contributors-chat', type: ChannelType.GuildText },
-      { name: 'pull-requests', type: ChannelType.GuildText },
-      { name: 'dev-updates', type: ChannelType.GuildText },
-      { name: 'rust-backend', type: ChannelType.GuildText },
-      { name: 'react-frontend', type: ChannelType.GuildText }
-    ]
-  },
-  EXTENSIONS: {
-    name: '🔌 EXTENSIONS & AI',
-    channels: [
-      { name: 'plugin-development', type: ChannelType.GuildText },
-      { name: 'ai-mcp-integration', type: ChannelType.GuildText },
-      { name: 'custom-scripts', type: ChannelType.GuildText }
-    ]
-  },
-  SHOWCASE: {
-    name: '🎨 SHOWCASE',
-    channels: [
-      { name: 'user-creations', type: ChannelType.GuildText },
-      { name: 'templates', type: ChannelType.GuildText },
-      { name: 'workflows', type: ChannelType.GuildText }
-    ]
-  },
-  BETA: {
-    name: '🧪 BETA & TESTING',
-    channels: [
-      { name: 'beta-testing', type: ChannelType.GuildText },
-      { name: 'nightly-builds', type: ChannelType.GuildText },
-      { name: 'test-results', type: ChannelType.GuildText }
-    ]
-  },
-  VOICE: {
-    name: '🎙️ VOICE CHANNELS',
-    channels: [
-      { name: 'General Hangout', type: ChannelType.GuildVoice },
-      { name: 'Study Together', type: ChannelType.GuildVoice },
-      { name: 'Office Hours', type: ChannelType.GuildVoice },
-      { name: 'Dev Standup', type: ChannelType.GuildVoice },
-      { name: 'Pair Programming', type: ChannelType.GuildVoice },
-      { name: 'Community Meeting', type: ChannelType.GuildVoice },
-      { name: 'Workshop Room', type: ChannelType.GuildVoice },
-      { name: 'Join to Create', type: ChannelType.GuildVoice }
-    ]
-  },
-  LOGS: {
-    name: '🤖 BOT & LOGS',
-    channels: [
-      { name: 'mod-logs', type: ChannelType.GuildText },
-      { name: 'bot-commands', type: ChannelType.GuildText },
-      { name: 'github-updates', type: ChannelType.GuildText },
-      { name: 'status-monitor', type: ChannelType.GuildText }
-    ]
+/**
+ * Creates a setup report
+ */
+export function generateSetupReport(data: {
+  guildName: string;
+  duration: number;
+  rolesCreated: number;
+  categoriesCreated: number;
+  channelsCreated: number;
+  errors: string[];
+  warnings: string[];
+}): string {
+  const lines = [
+    '='.repeat(60),
+    'SERVER SETUP REPORT',
+    '='.repeat(60),
+    '',
+    `Server: ${data.guildName}`,
+    `Duration: ${formatDuration(data.duration)}`,
+    '',
+    'RESULTS:',
+    `  Roles Created: ${data.rolesCreated}`,
+    `  Categories Created: ${data.categoriesCreated}`,
+    `  Channels Created: ${data.channelsCreated}`,
+    '',
+  ];
+
+  if (data.errors.length > 0) {
+    lines.push('ERRORS:');
+    data.errors.forEach(error => lines.push(`  - ${error}`));
+    lines.push('');
   }
+
+  if (data.warnings.length > 0) {
+    lines.push('WARNINGS:');
+    data.warnings.forEach(warning => lines.push(`  - ${warning}`));
+    lines.push('');
+  }
+
+  lines.push('='.repeat(60));
+
+  return lines.join('\n');
+}
+
+/**
+ * Saves setup log to file
+ */
+export function saveSetupLog(guildId: string, report: string): string {
+  const fs = require('fs');
+  const path = require('path');
+
+  const logsDir = path.join(process.cwd(), 'logs', 'setup');
+  if (!fs.existsSync(logsDir)) {
+    fs.mkdirSync(logsDir, { recursive: true });
+  }
+
+  const filename = `setup_${guildId}_${Date.now()}.log`;
+  const filepath = path.join(logsDir, filename);
+
+  fs.writeFileSync(filepath, report);
+  logger.info(`Setup log saved to: ${filepath}`);
+
+  return filepath;
+}
+
+// ============================================================================
+// EXPORT ALL UTILITIES
+// ============================================================================
+
+export default {
+  validateBotPermissions,
+  validateRoleHierarchy,
+  createServerBackup,
+  saveBackupToFile,
+  cleanupServer,
+  verifySetup,
+  createProgressBar,
+  formatDuration,
+  calculateETA,
+  withRetry,
+  delay,
+  RateLimiter,
+  generateSetupReport,
+  saveSetupLog,
 };

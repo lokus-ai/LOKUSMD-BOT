@@ -1,6 +1,16 @@
-import { SlashCommandBuilder, ChatInputCommandInteraction, EmbedBuilder, PermissionFlagsBits, Guild, TextChannel } from 'discord.js';
+import {
+  SlashCommandBuilder,
+  ChatInputCommandInteraction,
+  EmbedBuilder,
+  PermissionFlagsBits,
+  AttachmentBuilder,
+  User
+} from 'discord.js';
 import { AnalyticsService } from '../../services/analyticsService';
+import { engagementScoringService } from '../../services/engagementScoring';
+import { getAnalyticsScheduler } from '../../services/analyticsScheduler';
 import { checkAdminPermission, logAdminCommand } from '../../utils/permissions';
+import logger from '../../utils/logger';
 
 const analyticsService = new AnalyticsService();
 
@@ -11,6 +21,46 @@ export default {
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
     .addSubcommand(subcommand =>
       subcommand
+        .setName('dashboard')
+        .setDescription('Show live metrics dashboard')
+    )
+    .addSubcommand(subcommand =>
+      subcommand
+        .setName('user')
+        .setDescription('View individual user statistics')
+        .addUserOption(option =>
+          option
+            .setName('user')
+            .setDescription('The user to view stats for')
+            .setRequired(true)
+        )
+    )
+    .addSubcommand(subcommand =>
+      subcommand
+        .setName('channel')
+        .setDescription('View channel-specific statistics')
+        .addChannelOption(option =>
+          option
+            .setName('channel')
+            .setDescription('The channel to analyze')
+            .setRequired(true)
+        )
+        .addIntegerOption(option =>
+          option
+            .setName('days')
+            .setDescription('Number of days to analyze (1-90)')
+            .setMinValue(1)
+            .setMaxValue(90)
+            .setRequired(false)
+        )
+    )
+    .addSubcommand(subcommand =>
+      subcommand
+        .setName('export')
+        .setDescription('Export analytics data as CSV')
+    )
+    .addSubcommand(subcommand =>
+      subcommand
         .setName('overview')
         .setDescription('View overall server statistics')
     )
@@ -19,7 +69,8 @@ export default {
         .setName('activity')
         .setDescription('View server activity metrics')
         .addStringOption(option =>
-          option.setName('timeframe')
+          option
+            .setName('timeframe')
             .setDescription('Time period to analyze')
             .addChoices(
               { name: 'Last 24 Hours', value: '24h' },
@@ -32,41 +83,27 @@ export default {
     )
     .addSubcommand(subcommand =>
       subcommand
-        .setName('channels')
-        .setDescription('View channel usage statistics')
-    )
-    .addSubcommand(subcommand =>
-      subcommand
-        .setName('users')
-        .setDescription('View user activity statistics')
+        .setName('leaderboard')
+        .setDescription('View top contributors')
         .addIntegerOption(option =>
-          option.setName('top')
-            .setDescription('Number of top users to show (1-20)')
+          option
+            .setName('limit')
+            .setDescription('Number of users to show (1-25)')
             .setMinValue(1)
-            .setMaxValue(20)
+            .setMaxValue(25)
             .setRequired(false)
         )
-    )
-    .addSubcommand(subcommand =>
-      subcommand
-        .setName('tickets')
-        .setDescription('View ticket system analytics')
-    )
-    .addSubcommand(subcommand =>
-      subcommand
-        .setName('commands')
-        .setDescription('View bot command usage statistics')
     ),
 
   async execute(interaction: ChatInputCommandInteraction) {
-    // Check admin permissions first
+    // Check admin permissions
     if (!await checkAdminPermission(interaction)) {
       return;
     }
 
     if (!interaction.guild) {
       await interaction.reply({
-        content: '❌ This command can only be used in a server.',
+        content: 'This command can only be used in a server.',
         ephemeral: true
       });
       return;
@@ -74,43 +111,346 @@ export default {
 
     const subcommand = interaction.options.getSubcommand();
     logAdminCommand(interaction, `analytics ${subcommand}`);
-    
+
     await interaction.deferReply({ ephemeral: true });
 
     try {
       switch (subcommand) {
+        case 'dashboard':
+          await this.handleDashboard(interaction);
+          break;
+        case 'user':
+          await this.handleUser(interaction);
+          break;
+        case 'channel':
+          await this.handleChannel(interaction);
+          break;
+        case 'export':
+          await this.handleExport(interaction);
+          break;
         case 'overview':
           await this.handleOverview(interaction);
           break;
         case 'activity':
           await this.handleActivity(interaction);
           break;
-        case 'channels':
-          await this.handleChannels(interaction);
-          break;
-        case 'users':
-          await this.handleUsers(interaction);
-          break;
-        case 'tickets':
-          await this.handleTickets(interaction);
-          break;
-        case 'commands':
-          await this.handleCommands(interaction);
+        case 'leaderboard':
+          await this.handleLeaderboard(interaction);
           break;
       }
     } catch (error) {
+      logger.error('Error executing analytics command:', error);
       await interaction.editReply({
-        content: '❌ Error fetching analytics data. Please try again later.'
+        content: 'An error occurred while fetching analytics data. Please try again later.'
       });
     }
   },
 
+  /**
+   * Handle /analytics dashboard - Show live metrics
+   */
+  async handleDashboard(interaction: ChatInputCommandInteraction) {
+    const guildId = interaction.guild!.id;
+    const metrics = await analyticsService.getLiveMetrics(guildId);
+
+    if (!metrics) {
+      await interaction.editReply({
+        content: 'Unable to fetch live metrics. The analytics system may not be fully configured.'
+      });
+      return;
+    }
+
+    const embed = new EmbedBuilder()
+      .setColor(0x5865f2)
+      .setTitle('LOKUS COMMUNITY METRICS - LIVE')
+      .setDescription('Real-time analytics dashboard');
+
+    // Members section
+    const membersChange = metrics.membersTodayChange > 0
+      ? `(+${metrics.membersTodayChange} today)`
+      : metrics.membersTodayChange < 0
+      ? `(${metrics.membersTodayChange} today)`
+      : '';
+
+    const membersTrend = metrics.membersTodayChange > 0 ? ' 📈' : '';
+
+    embed.addFields({
+      name: '\u200B',
+      value: [
+        `**Members**: ${metrics.totalMembers.toLocaleString()} ${membersChange}${membersTrend}`,
+        `**Online**: ${metrics.onlineMembers.toLocaleString()} (${metrics.onlinePercentage}% of total)`,
+        `**Messages Today**: ${metrics.messagesToday.toLocaleString()} (${metrics.messagesTrend} vs yesterday)`,
+        `**Open Tickets**: ${metrics.openTickets} (avg response: ${metrics.avgResponseTime})`,
+      ].join('\n'),
+      inline: false
+    });
+
+    // Growth trends
+    const retentionBar = engagementScoringService.generateProgressBar(metrics.retentionRate);
+    const activityBar = engagementScoringService.generateProgressBar(metrics.weeklyActivity);
+
+    embed.addFields({
+      name: '**Growth Trends** (7 days)',
+      value: [
+        `${retentionBar} ${metrics.retentionRate}% retention rate`,
+        `${activityBar} ${metrics.weeklyActivity}% weekly activity`
+      ].join('\n'),
+      inline: false
+    });
+
+    // Top channels
+    if (metrics.topChannels.length > 0) {
+      const channelsText = metrics.topChannels
+        .map(ch => `#${ch.name}: ${ch.messages.toLocaleString()} messages`)
+        .join('\n');
+
+      embed.addFields({
+        name: '**Top Channels** (24h)',
+        value: channelsText,
+        inline: false
+      });
+    }
+
+    // Top contributors
+    if (metrics.topContributors.length > 0) {
+      const contributorsText = metrics.topContributors
+        .map(user => `@${user.username}: ${user.count} helpful messages`)
+        .join('\n');
+
+      embed.addFields({
+        name: '**Top Contributors**',
+        value: contributorsText,
+        inline: false
+      });
+    }
+
+    // Community health
+    const healthEmoji = {
+      'EXCELLENT': '✅',
+      'GOOD': '👍',
+      'FAIR': '⚠️',
+      'POOR': '❌'
+    }[metrics.communityHealth] || '❓';
+
+    embed.addFields({
+      name: '**Community Health**',
+      value: `${metrics.communityHealth} ${healthEmoji}`,
+      inline: false
+    });
+
+    embed.setFooter({
+      text: 'Data refreshes every 2 minutes'
+    });
+    embed.setTimestamp();
+
+    await interaction.editReply({ embeds: [embed] });
+  },
+
+  /**
+   * Handle /analytics user - Individual user stats
+   */
+  async handleUser(interaction: ChatInputCommandInteraction) {
+    const targetUser = interaction.options.getUser('user', true);
+    const metrics = await engagementScoringService.getUserEngagementMetrics(targetUser.id);
+
+    if (!metrics) {
+      await interaction.editReply({
+        content: `No analytics data available for ${targetUser.tag}. User may not be tracked in the database yet.`
+      });
+      return;
+    }
+
+    const embed = new EmbedBuilder()
+      .setColor(0xf59e0b)
+      .setTitle(`User Analytics: ${metrics.username}`)
+      .setThumbnail(targetUser.displayAvatarURL())
+      .setDescription(`Comprehensive engagement metrics for ${targetUser.tag}`);
+
+    // Overall scores
+    embed.addFields({
+      name: '**Overall Reputation**',
+      value: [
+        `**Score**: ${metrics.overallReputation.toLocaleString()}`,
+        `**Server Rank**: #${metrics.rank}`,
+        `**Level**: ${Math.floor(Math.sqrt(metrics.overallReputation / 100)) + 1}`
+      ].join('\n'),
+      inline: false
+    });
+
+    // Activity score
+    embed.addFields({
+      name: '**Activity Score**: ' + metrics.activityScore.toLocaleString(),
+      value: [
+        `Messages: ${metrics.messages.toLocaleString()}`,
+        `Reactions: ${metrics.reactions.toLocaleString()}`,
+        `Voice Time: ${Math.floor(metrics.voiceMinutes / 60)}h ${metrics.voiceMinutes % 60}m`
+      ].join('\n'),
+      inline: true
+    });
+
+    // Helpfulness score
+    embed.addFields({
+      name: '**Helpfulness Score**: ' + metrics.helpfulnessScore.toLocaleString(),
+      value: [
+        `Solutions Marked: ${metrics.solutionsMarked}`,
+        `Positive Feedback: ${metrics.positiveFeedback}`,
+        `Help Rating: ${metrics.solutionsMarked > 0 ? 'Expert' : 'Active'}`
+      ].join('\n'),
+      inline: true
+    });
+
+    // Community score
+    embed.addFields({
+      name: '**Community Score**: ' + metrics.communityScore.toLocaleString(),
+      value: [
+        `Events Attended: ${metrics.eventsAttended}`,
+        `Invites Sent: ${metrics.invitesSent}`,
+        `Participation: ${metrics.communityScore > 100 ? 'High' : 'Moderate'}`
+      ].join('\n'),
+      inline: true
+    });
+
+    // Score breakdown chart (visual)
+    const totalScore = metrics.activityScore + metrics.helpfulnessScore + metrics.communityScore;
+    const activityPct = Math.round((metrics.activityScore / totalScore) * 100);
+    const helpfulPct = Math.round((metrics.helpfulnessScore / totalScore) * 100);
+    const communityPct = Math.round((metrics.communityScore / totalScore) * 100);
+
+    embed.addFields({
+      name: '**Score Breakdown**',
+      value: [
+        `Activity: ${engagementScoringService.generateProgressBar(activityPct)} ${activityPct}%`,
+        `Helpful: ${engagementScoringService.generateProgressBar(helpfulPct)} ${helpfulPct}%`,
+        `Community: ${engagementScoringService.generateProgressBar(communityPct)} ${communityPct}%`
+      ].join('\n'),
+      inline: false
+    });
+
+    embed.setFooter({
+      text: 'Stats based on last 30 days of activity'
+    });
+    embed.setTimestamp();
+
+    await interaction.editReply({ embeds: [embed] });
+  },
+
+  /**
+   * Handle /analytics channel - Channel-specific stats
+   */
+  async handleChannel(interaction: ChatInputCommandInteraction) {
+    const channel = interaction.options.getChannel('channel', true);
+    const days = interaction.options.getInteger('days') || 7;
+
+    const analytics = await analyticsService.getChannelAnalytics(channel.id, days);
+
+    if (!analytics) {
+      await interaction.editReply({
+        content: `No analytics data available for ${channel.name}. The channel may not have enough activity yet.`
+      });
+      return;
+    }
+
+    const embed = new EmbedBuilder()
+      .setColor(0x8b5cf6)
+      .setTitle(`Channel Analytics: #${analytics.channelName}`)
+      .setDescription(`Statistics for the last ${days} day(s)`);
+
+    // Overview metrics
+    embed.addFields({
+      name: '**Overview**',
+      value: [
+        `**Total Messages**: ${analytics.totalMessages.toLocaleString()}`,
+        `**Avg Daily Messages**: ${Math.round(analytics.totalMessages / days).toLocaleString()}`,
+        `**Unique Users**: ${analytics.avgUniqueUsers}`,
+        `**Engagement Rate**: ${analytics.engagementRate} msg/user`
+      ].join('\n'),
+      inline: false
+    });
+
+    // Engagement metrics
+    embed.addFields(
+      {
+        name: '**Reactions**',
+        value: analytics.totalReactions.toLocaleString(),
+        inline: true
+      },
+      {
+        name: '**Threads**',
+        value: analytics.totalThreads.toLocaleString(),
+        inline: true
+      },
+      {
+        name: '**Activity Level**',
+        value: analytics.totalMessages > 1000 ? 'Very High' : analytics.totalMessages > 500 ? 'High' : 'Moderate',
+        inline: true
+      }
+    );
+
+    // Daily trend (last 7 days)
+    if (analytics.dailyBreakdown && analytics.dailyBreakdown.length > 0) {
+      const trendData = analytics.dailyBreakdown.slice(0, 7).reverse();
+      const trendText = trendData
+        .map((day: any) => {
+          const date = new Date(day.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+          const bar = engagementScoringService.generateProgressBar(
+            Math.min((day.message_count / analytics.totalMessages) * 100, 100),
+            5
+          );
+          return `${date}: ${bar} ${day.message_count} msgs`;
+        })
+        .join('\n');
+
+      embed.addFields({
+        name: '**Daily Activity Trend**',
+        value: trendText || 'No trend data',
+        inline: false
+      });
+    }
+
+    embed.setFooter({
+      text: `Channel ID: ${channel.id}`
+    });
+    embed.setTimestamp();
+
+    await interaction.editReply({ embeds: [embed] });
+  },
+
+  /**
+   * Handle /analytics export - Export data as CSV
+   */
+  async handleExport(interaction: ChatInputCommandInteraction) {
+    const guildId = interaction.guild!.id;
+    const csv = await analyticsService.exportAnalyticsCSV(guildId);
+
+    if (!csv || csv === 'Database not available' || csv === 'No data available') {
+      await interaction.editReply({
+        content: 'Unable to export analytics data. The system may not be fully configured.'
+      });
+      return;
+    }
+
+    // Create attachment
+    const buffer = Buffer.from(csv, 'utf-8');
+    const timestamp = new Date().toISOString().split('T')[0];
+    const attachment = new AttachmentBuilder(buffer, {
+      name: `analytics-export-${timestamp}.csv`
+    });
+
+    await interaction.editReply({
+      content: 'Analytics data exported successfully!',
+      files: [attachment]
+    });
+  },
+
+  /**
+   * Handle /analytics overview - Overall server stats
+   */
   async handleOverview(interaction: ChatInputCommandInteraction) {
-    const guild = interaction.guild as Guild;
-    await guild.members.fetch(); // Ensure we have all members
+    const guild = interaction.guild!;
+    await guild.members.fetch();
 
     const totalMembers = guild.memberCount;
-    const onlineMembers = guild.members.cache.filter(member => 
+    const onlineMembers = guild.members.cache.filter(member =>
       member.presence?.status && member.presence.status !== 'offline'
     ).size;
     const botMembers = guild.members.cache.filter(member => member.user.bot).size;
@@ -124,141 +464,99 @@ export default {
     const emojis = guild.emojis.cache.size;
 
     const serverAge = Math.floor((Date.now() - guild.createdTimestamp) / (1000 * 60 * 60 * 24));
-    const memberJoinedToday = guild.members.cache.filter(member => 
+    const memberJoinedToday = guild.members.cache.filter(member =>
       member.joinedTimestamp && (Date.now() - member.joinedTimestamp) < 24 * 60 * 60 * 1000
     ).size;
 
     const embed = new EmbedBuilder()
       .setColor(0x7289da)
-      .setTitle(`📊 ${guild.name} - Server Overview`)
+      .setTitle(`${guild.name} - Server Overview`)
       .setThumbnail(guild.iconURL())
       .addFields(
         {
-          name: '👥 Members',
+          name: '**Members**',
           value: [
-            `**Total:** ${totalMembers.toLocaleString()}`,
-            `**Online:** ${onlineMembers.toLocaleString()}`,
-            `**Humans:** ${humanMembers.toLocaleString()}`,
-            `**Bots:** ${botMembers.toLocaleString()}`,
-            `**Joined Today:** ${memberJoinedToday}`
+            `Total: ${totalMembers.toLocaleString()}`,
+            `Online: ${onlineMembers.toLocaleString()}`,
+            `Humans: ${humanMembers.toLocaleString()}`,
+            `Bots: ${botMembers.toLocaleString()}`,
+            `Joined Today: ${memberJoinedToday}`
           ].join('\n'),
           inline: true
         },
         {
-          name: '📺 Channels',
+          name: '**Channels**',
           value: [
-            `**Text:** ${textChannels}`,
-            `**Voice:** ${voiceChannels}`,
-            `**Categories:** ${categories}`,
-            `**Total:** ${textChannels + voiceChannels}`
+            `Text: ${textChannels}`,
+            `Voice: ${voiceChannels}`,
+            `Categories: ${categories}`,
+            `Total: ${textChannels + voiceChannels}`
           ].join('\n'),
           inline: true
         },
         {
-          name: '⚙️ Server Info',
+          name: '**Server Info**',
           value: [
-            `**Roles:** ${roles}`,
-            `**Emojis:** ${emojis}`,
-            `**Boost Level:** ${guild.premiumTier}`,
-            `**Boosts:** ${guild.premiumSubscriptionCount || 0}`,
-            `**Server Age:** ${serverAge} days`
+            `Roles: ${roles}`,
+            `Emojis: ${emojis}`,
+            `Boost Level: ${guild.premiumTier}`,
+            `Boosts: ${guild.premiumSubscriptionCount || 0}`,
+            `Server Age: ${serverAge} days`
           ].join('\n'),
           inline: true
         }
       )
-      .setFooter({ 
-        text: `Server ID: ${guild.id}`,
-        iconURL: interaction.client.user?.displayAvatarURL()
+      .setFooter({
+        text: `Server ID: ${guild.id}`
       })
       .setTimestamp();
 
     await interaction.editReply({ embeds: [embed] });
   },
 
+  /**
+   * Handle /analytics activity - Activity metrics
+   */
   async handleActivity(interaction: ChatInputCommandInteraction) {
-    const timeframe = interaction.options.get('timeframe')?.value as string || '7d';
-    const guild = interaction.guild as Guild;
+    const timeframe = interaction.options.getString('timeframe') || '7d';
+    const activityData = await analyticsService.getActivityMetrics(interaction.guild!.id, timeframe as any);
 
-    // Mock activity data (in real implementation, this would come from database)
-    const activityData = {
-      '24h': { messages: 342, joins: 5, leaves: 2, reactions: 156 },
-      '7d': { messages: 2847, joins: 23, leaves: 8, reactions: 1205 },
-      '30d': { messages: 12435, joins: 89, leaves: 34, reactions: 5677 },
-      'all': { messages: 156789, joins: 1234, leaves: 456, reactions: 45678 }
-    };
-
-    const data = activityData[timeframe as keyof typeof activityData];
     const timeframeLabel = {
       '24h': 'Last 24 Hours',
-      '7d': 'Last 7 Days', 
+      '7d': 'Last 7 Days',
       '30d': 'Last 30 Days',
       'all': 'All Time'
     }[timeframe];
 
-    // Calculate activity trends (mock data)
-    const trends = {
-      messages: '+12%',
-      joins: '+5%',
-      leaves: '-3%',
-      reactions: '+18%'
-    };
-
     const embed = new EmbedBuilder()
       .setColor(0x28a745)
-      .setTitle(`📈 Server Activity - ${timeframeLabel}`)
-      .setDescription(`Activity statistics for ${guild.name}`)
+      .setTitle(`Server Activity - ${timeframeLabel}`)
+      .setDescription(`Activity statistics for ${interaction.guild!.name}`)
       .addFields(
         {
-          name: '💬 Messages',
+          name: '**Messages**',
           value: [
-            `**Total:** ${data.messages.toLocaleString()}`,
-            `**Trend:** ${trends.messages}`,
-            `**Daily Avg:** ${Math.round(data.messages / (timeframe === '24h' ? 1 : timeframe === '7d' ? 7 : timeframe === '30d' ? 30 : 365)).toLocaleString()}`
+            `Total: ${activityData.messages.toLocaleString()}`,
+            `Active Users: ${activityData.activeUsers}`,
+            `Avg/User: ${Math.round(activityData.messages / activityData.activeUsers)}`
           ].join('\n'),
           inline: true
         },
         {
-          name: '📥 Joins',
+          name: '**Reactions**',
           value: [
-            `**Total:** ${data.joins.toLocaleString()}`,
-            `**Trend:** ${trends.joins}`,
-            `**Daily Avg:** ${Math.round(data.joins / (timeframe === '24h' ? 1 : timeframe === '7d' ? 7 : timeframe === '30d' ? 30 : 365))}`
+            `Total: ${activityData.reactions.toLocaleString()}`,
+            `Engagement: ${((activityData.reactions / activityData.messages) * 100).toFixed(1)}%`,
+            `Avg/Message: ${(activityData.reactions / activityData.messages).toFixed(2)}`
           ].join('\n'),
           inline: true
         },
         {
-          name: '📤 Leaves',
+          name: '**Member Changes**',
           value: [
-            `**Total:** ${data.leaves.toLocaleString()}`,
-            `**Trend:** ${trends.leaves}`,
-            `**Daily Avg:** ${Math.round(data.leaves / (timeframe === '24h' ? 1 : timeframe === '7d' ? 7 : timeframe === '30d' ? 30 : 365))}`
-          ].join('\n'),
-          inline: true
-        },
-        {
-          name: '⭐ Reactions',
-          value: [
-            `**Total:** ${data.reactions.toLocaleString()}`,
-            `**Trend:** ${trends.reactions}`,
-            `**Daily Avg:** ${Math.round(data.reactions / (timeframe === '24h' ? 1 : timeframe === '7d' ? 7 : timeframe === '30d' ? 30 : 365)).toLocaleString()}`
-          ].join('\n'),
-          inline: true
-        },
-        {
-          name: '📊 Activity Score',
-          value: [
-            `**Engagement:** High`,
-            `**Growth Rate:** +8.5%`,
-            `**Retention:** 92%`
-          ].join('\n'),
-          inline: true
-        },
-        {
-          name: '⏰ Peak Hours',
-          value: [
-            `**Most Active:** 8-10 PM`,
-            `**Least Active:** 3-5 AM`,
-            `**Timezone:** Server Local`
+            `Joins: ${activityData.joins}`,
+            `Leaves: ${activityData.leaves}`,
+            `Net Change: ${activityData.joins - activityData.leaves >= 0 ? '+' : ''}${activityData.joins - activityData.leaves}`
           ].join('\n'),
           inline: true
         }
@@ -268,216 +566,39 @@ export default {
     await interaction.editReply({ embeds: [embed] });
   },
 
-  async handleChannels(interaction: ChatInputCommandInteraction) {
-    const guild = interaction.guild as Guild;
-    
-    // Mock channel activity data
-    const channelStats = [
-      { name: 'general', messages: 1245, users: 45, category: 'General' },
-      { name: 'announcements', messages: 23, users: 12, category: 'Info' },
-      { name: 'development', messages: 856, users: 23, category: 'Development' },
-      { name: 'support', messages: 432, users: 34, category: 'Support' },
-      { name: 'off-topic', messages: 678, users: 28, category: 'General' }
-    ].sort((a, b) => b.messages - a.messages);
+  /**
+   * Handle /analytics leaderboard - Top contributors
+   */
+  async handleLeaderboard(interaction: ChatInputCommandInteraction) {
+    const limit = interaction.options.getInteger('limit') || 10;
+    const topContributors = await engagementScoringService.getTopContributors(limit);
 
-    const embed = new EmbedBuilder()
-      .setColor(0x8b5cf6)
-      .setTitle('📺 Channel Usage Statistics')
-      .setDescription('Most active channels in the last 7 days')
-      .setTimestamp();
-
-    channelStats.slice(0, 10).forEach((channel, index) => {
-      const emoji = index === 0 ? '🥇' : index === 1 ? '🥈' : index === 2 ? '🥉' : '📌';
-      embed.addFields({
-        name: `${emoji} #${channel.name}`,
-        value: [
-          `**Messages:** ${channel.messages.toLocaleString()}`,
-          `**Active Users:** ${channel.users}`,
-          `**Category:** ${channel.category}`
-        ].join('\n'),
-        inline: true
+    if (topContributors.length === 0) {
+      await interaction.editReply({
+        content: 'No contributor data available yet. The analytics system may still be gathering data.'
       });
-    });
-
-    // Add summary statistics
-    const totalMessages = channelStats.reduce((sum, ch) => sum + ch.messages, 0);
-    const totalUsers = channelStats.reduce((sum, ch) => sum + ch.users, 0);
-    
-    embed.addFields({
-      name: '📈 Summary',
-      value: [
-        `**Total Messages:** ${totalMessages.toLocaleString()}`,
-        `**Active Channels:** ${channelStats.length}`,
-        `**Total Active Users:** ${totalUsers}`,
-        `**Avg Messages/Channel:** ${Math.round(totalMessages / channelStats.length).toLocaleString()}`
-      ].join('\n'),
-      inline: false
-    });
-
-    await interaction.editReply({ embeds: [embed] });
-  },
-
-  async handleUsers(interaction: ChatInputCommandInteraction) {
-    const topCount = interaction.options.get('top')?.value as number || 10;
-    const guild = interaction.guild as Guild;
-
-    // Mock user activity data
-    const userStats = [
-      { user: 'ContributorA', messages: 245, reactions: 89, joinDate: '2023-01-15' },
-      { user: 'DeveloperB', messages: 198, reactions: 156, joinDate: '2023-02-03' },
-      { user: 'ModeratorC', messages: 167, reactions: 234, joinDate: '2023-01-20' },
-      { user: 'UserD', messages: 134, reactions: 67, joinDate: '2023-03-12' },
-      { user: 'HelperE', messages: 123, reactions: 145, joinDate: '2023-02-28' }
-    ].sort((a, b) => b.messages - a.messages);
+      return;
+    }
 
     const embed = new EmbedBuilder()
       .setColor(0xf59e0b)
-      .setTitle(`👥 Top ${topCount} Most Active Users`)
-      .setDescription('User activity in the last 7 days')
+      .setTitle(`Top ${limit} Contributors`)
+      .setDescription('Most active and helpful community members')
       .setTimestamp();
 
-    userStats.slice(0, topCount).forEach((user, index) => {
-      const medal = index === 0 ? '🥇' : index === 1 ? '🥈' : index === 2 ? '🥉' : `${index + 1}️⃣`;
+    topContributors.forEach((contributor, index) => {
+      const medal = index === 0 ? '🥇' : index === 1 ? '🥈' : index === 2 ? '🥉' : `${index + 1}.`;
+
       embed.addFields({
-        name: `${medal} ${user.user}`,
+        name: `${medal} ${contributor.username}`,
         value: [
-          `**Messages:** ${user.messages}`,
-          `**Reactions:** ${user.reactions}`,
-          `**Member Since:** ${user.joinDate}`
+          `Reputation: ${contributor.overallReputation.toLocaleString()}`,
+          `Messages: ${contributor.messages.toLocaleString()}`,
+          `Solutions: ${contributor.solutionsMarked}`,
+          `Activity: ${contributor.activityScore.toLocaleString()}`
         ].join('\n'),
         inline: true
       });
-    });
-
-    // Add engagement metrics
-    embed.addFields({
-      name: '📊 Engagement Metrics',
-      value: [
-        `**Total Active Users:** ${userStats.length}`,
-        `**Avg Messages/User:** ${Math.round(userStats.reduce((sum, u) => sum + u.messages, 0) / userStats.length)}`,
-        `**Avg Reactions/User:** ${Math.round(userStats.reduce((sum, u) => sum + u.reactions, 0) / userStats.length)}`,
-        `**Activity Distribution:** Healthy`
-      ].join('\n'),
-      inline: false
-    });
-
-    await interaction.editReply({ embeds: [embed] });
-  },
-
-  async handleTickets(interaction: ChatInputCommandInteraction) {
-    // Mock ticket analytics data
-    const ticketStats = {
-      total: 156,
-      open: 12,
-      closed: 144,
-      avgResponseTime: '2.3 hours',
-      avgResolutionTime: '18.5 hours',
-      satisfaction: 4.7,
-      categories: [
-        { name: 'Bug Reports', count: 45, avgTime: '12h' },
-        { name: 'Feature Requests', count: 32, avgTime: '25h' },
-        { name: 'General Support', count: 28, avgTime: '8h' },
-        { name: 'Account Issues', count: 23, avgTime: '15h' },
-        { name: 'Technical Help', count: 18, avgTime: '20h' }
-      ]
-    };
-
-    const embed = new EmbedBuilder()
-      .setColor(0x10b981)
-      .setTitle('🎫 Ticket System Analytics')
-      .setDescription('Comprehensive ticket statistics')
-      .addFields(
-        {
-          name: '📈 Overview',
-          value: [
-            `**Total Tickets:** ${ticketStats.total}`,
-            `**Open:** ${ticketStats.open}`,
-            `**Closed:** ${ticketStats.closed}`,
-            `**Resolution Rate:** ${Math.round((ticketStats.closed / ticketStats.total) * 100)}%`
-          ].join('\n'),
-          inline: true
-        },
-        {
-          name: '⏱️ Response Times',
-          value: [
-            `**Avg Response:** ${ticketStats.avgResponseTime}`,
-            `**Avg Resolution:** ${ticketStats.avgResolutionTime}`,
-            `**Satisfaction:** ${ticketStats.satisfaction}/5.0 ⭐`,
-            `**SLA Compliance:** 95%`
-          ].join('\n'),
-          inline: true
-        },
-        {
-          name: '📊 Performance',
-          value: [
-            `**First Response:** < 4h`,
-            `**Resolution Target:** < 24h`,
-            `**Escalation Rate:** 8%`,
-            `**Reopened Rate:** 3%`
-          ].join('\n'),
-          inline: true
-        }
-      )
-      .setTimestamp();
-
-    // Add category breakdown
-    ticketStats.categories.forEach(category => {
-      embed.addFields({
-        name: `📁 ${category.name}`,
-        value: [
-          `**Count:** ${category.count}`,
-          `**Avg Time:** ${category.avgTime}`,
-          `**% of Total:** ${Math.round((category.count / ticketStats.total) * 100)}%`
-        ].join('\n'),
-        inline: true
-      });
-    });
-
-    await interaction.editReply({ embeds: [embed] });
-  },
-
-  async handleCommands(interaction: ChatInputCommandInteraction) {
-    // Mock command usage data
-    const commandStats = [
-      { name: 'help', uses: 234, category: 'General' },
-      { name: 'ping', uses: 189, category: 'General' },
-      { name: 'ticket create', uses: 67, category: 'Tickets' },
-      { name: 'ask', uses: 45, category: 'AI' },
-      { name: 'issues list', uses: 34, category: 'GitHub' },
-      { name: 'download', uses: 29, category: 'Lokus' },
-      { name: 'analyze', uses: 23, category: 'AI' },
-      { name: 'stats overview', uses: 18, category: 'GitHub' }
-    ].sort((a, b) => b.uses - a.uses);
-
-    const embed = new EmbedBuilder()
-      .setColor(0x6366f1)
-      .setTitle('🤖 Bot Command Usage')
-      .setDescription('Most used commands in the last 30 days')
-      .setTimestamp();
-
-    commandStats.forEach((cmd, index) => {
-      const emoji = index < 3 ? ['🥇', '🥈', '🥉'][index] : '📌';
-      embed.addFields({
-        name: `${emoji} /${cmd.name}`,
-        value: [
-          `**Uses:** ${cmd.uses}`,
-          `**Category:** ${cmd.category}`,
-          `**Avg/Day:** ${Math.round(cmd.uses / 30)}`
-        ].join('\n'),
-        inline: true
-      });
-    });
-
-    const totalUses = commandStats.reduce((sum, cmd) => sum + cmd.uses, 0);
-    embed.addFields({
-      name: '📊 Summary',
-      value: [
-        `**Total Commands:** ${totalUses.toLocaleString()}`,
-        `**Daily Average:** ${Math.round(totalUses / 30)}`,
-        `**Most Popular Category:** General`,
-        `**Success Rate:** 98.5%`
-      ].join('\n'),
-      inline: false
     });
 
     await interaction.editReply({ embeds: [embed] });
