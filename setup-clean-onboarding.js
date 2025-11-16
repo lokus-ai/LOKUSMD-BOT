@@ -142,6 +142,33 @@ client.once('ready', async () => {
                     ])
             );
 
+        // Platform developer roles dropdown
+        const platformRoles = new ActionRowBuilder()
+            .addComponents(
+                new StringSelectMenuBuilder()
+                    .setCustomId('select_platform_roles')
+                    .setPlaceholder('What platform do you develop on?')
+                    .setMinValues(0)
+                    .setMaxValues(3)
+                    .addOptions([
+                        {
+                            label: 'Mac Developer',
+                            description: 'Develop on macOS',
+                            value: 'mac-dev'
+                        },
+                        {
+                            label: 'Windows Developer',
+                            description: 'Develop on Windows',
+                            value: 'windows-dev'
+                        },
+                        {
+                            label: 'Linux Developer',
+                            description: 'Develop on Linux',
+                            value: 'linux-dev'
+                        }
+                    ])
+            );
+
         // Notification preferences
         const notificationButtons = new ActionRowBuilder()
             .addComponents(
@@ -162,7 +189,7 @@ client.once('ready', async () => {
         // Send onboarding message
         const message = await introChannel.send({
             embeds: [welcomeEmbed],
-            components: [interestRoles, pkmRoles, notificationButtons]
+            components: [interestRoles, pkmRoles, platformRoles, notificationButtons]
         });
 
         await message.pin();

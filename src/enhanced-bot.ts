@@ -19,8 +19,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { githubBioVerification } from './services/githubBioVerification';
 import { GitHubRoleService } from './services/githubRoleService';
+import { GitHubContributionService } from './services/githubContributionService';
 import { GitHubSyncScheduler } from './schedules/githubSyncScheduler';
 import { DeveloperShowcaseScheduler } from './schedules/developerShowcaseScheduler';
+import { GitHubUpdatesScheduler } from './schedules/githubUpdatesScheduler';
+import { database as analyticsDb } from './utils/database';
 
 dotenv.config();
 
@@ -248,6 +251,11 @@ client.once(Events.ClientReady, () => {
   showcaseScheduler.start();
   console.log('✅ Developer Showcase Scheduler started (runs Monday at 10 AM)');
 
+  // GitHub Updates Scheduler (every 2 hours)
+  const githubUpdatesScheduler = new GitHubUpdatesScheduler(client);
+  githubUpdatesScheduler.start();
+  console.log('✅ GitHub Updates Scheduler started (runs every 2 hours)');
+
   client.user?.setActivity('Lokus Community | /help', { type: 3 });
 });
 
@@ -260,6 +268,13 @@ client.on(Events.GuildMemberAdd, async (member) => {
 
   // Create user in database
   getOrCreateUser(member.id, member.user.username);
+
+  // Log member join for analytics
+  try {
+    await analyticsDb.logMemberChange(member.id, member.guild.id, 'join', member.user.username);
+  } catch (error) {
+    console.error('Analytics logging error:', error);
+  }
 
   // Send welcome DM
   try {
@@ -283,11 +298,40 @@ client.on(Events.GuildMemberAdd, async (member) => {
 });
 
 // ═══════════════════════════════════════════════════════════
+// EVENT: MEMBER LEAVE
+// ═══════════════════════════════════════════════════════════
+
+client.on(Events.GuildMemberRemove, async (member) => {
+  console.log(`👋 Member left: ${member.user.tag}`);
+
+  // Log member leave for analytics
+  try {
+    await analyticsDb.logMemberChange(member.id, member.guild.id, 'leave', member.user.username);
+  } catch (error) {
+    console.error('Analytics logging error:', error);
+  }
+});
+
+// ═══════════════════════════════════════════════════════════
 // EVENT: MESSAGE (XP System)
 // ═══════════════════════════════════════════════════════════
 
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot || !message.guild) return;
+
+  // Log message for analytics
+  try {
+    await analyticsDb.logMessage(
+      message.author.id,
+      message.channelId,
+      message.guild.id,
+      message.content.length,
+      message.attachments.size > 0,
+      message.mentions.users.size > 0
+    );
+  } catch (error) {
+    console.error('Analytics logging error:', error);
+  }
 
   const user = getOrCreateUser(message.author.id, message.author.username);
   const now = Date.now();
@@ -370,7 +414,7 @@ client.on(Events.MessageCreate, async (message) => {
 
 client.on(Events.VoiceStateUpdate, async (oldState: VoiceState, newState: VoiceState) => {
   const userId = newState.member?.id;
-  if (!userId) return;
+  if (!userId || !newState.guild) return;
 
   // User joined a voice channel
   if (!oldState.channelId && newState.channelId) {
@@ -379,10 +423,24 @@ client.on(Events.VoiceStateUpdate, async (oldState: VoiceState, newState: VoiceS
       newState.channelId,
       Date.now()
     );
+
+    // Log voice join for analytics
+    try {
+      await analyticsDb.logVoiceJoin(userId, newState.channelId, newState.guild.id);
+    } catch (error) {
+      console.error('Analytics logging error:', error);
+    }
   }
 
   // User left a voice channel
   if (oldState.channelId && !newState.channelId) {
+    // Log voice leave for analytics
+    try {
+      await analyticsDb.logVoiceLeave(userId, oldState.channelId, oldState.guild?.id || '');
+    } catch (error) {
+      console.error('Analytics logging error:', error);
+    }
+
     const session = db.prepare('SELECT * FROM voice_sessions WHERE user_id = ? AND channel_id = ?').get(
       userId,
       oldState.channelId
@@ -629,6 +687,10 @@ async function handleGitHubCommand(interaction: any) {
 
     else if (subcommand === 'leaderboard') {
       await handleGithubLeaderboardCommand(interaction);
+    }
+
+    else if (subcommand === 'sync') {
+      await handleGithubSyncCommand(interaction);
     }
   } catch (error) {
     console.error('GitHub API error:', error);
@@ -1221,6 +1283,78 @@ async function handleGithubLeaderboardCommand(interaction: any) {
   await interaction.reply({ embeds: [embed] });
 }
 
+// ═══════════════════════════════════════════════════════════
+// COMMAND: /github sync
+// ═══════════════════════════════════════════════════════════
+
+async function handleGithubSyncCommand(interaction: any) {
+  await interaction.deferReply({ ephemeral: true });
+
+  const discordId = interaction.user.id;
+
+  // Check if user has verified GitHub account
+  const githubUser = db.prepare('SELECT * FROM github_users WHERE discord_id = ? AND verified = 1').get(discordId) as any;
+
+  if (!githubUser) {
+    const embed = new EmbedBuilder()
+      .setColor(0xFF6B6B)
+      .setTitle('GitHub Not Linked')
+      .setDescription('You haven\'t verified your GitHub account yet!')
+      .addFields({
+        name: 'How to Verify',
+        value: 'Use `/github verify-bio <username>` to link your GitHub account',
+        inline: false
+      })
+      .setTimestamp();
+
+    await interaction.editReply({ embeds: [embed] });
+    return;
+  }
+
+  try {
+    // Initialize the contribution service (it uses the same database file)
+    const contributionService = new GitHubContributionService();
+
+    // Sync contributions
+    const result = await contributionService.syncUserContributions(discordId);
+
+    // Update roles based on new stats
+    await GitHubRoleService.checkAndAssignRoles(interaction.guildId, discordId);
+
+    const embed = new EmbedBuilder()
+      .setColor(0x57F287)
+      .setTitle('✅ GitHub Sync Complete')
+      .setDescription(`Successfully synced **${result.contributions_added}** new contributions!`)
+      .addFields(
+        { name: 'Commit XP', value: `${result.xp_earned.commits} XP`, inline: true },
+        { name: 'PR XP', value: `${result.xp_earned.prs} XP`, inline: true },
+        { name: 'Issue XP', value: `${result.xp_earned.issues} XP`, inline: true },
+        { name: 'Review XP', value: `${result.xp_earned.reviews} XP`, inline: true },
+        { name: 'Total XP', value: `**${result.xp_earned.total} XP**`, inline: true },
+        { name: 'Next Auto-Sync', value: 'Daily at 2:00 AM', inline: true }
+      )
+      .setFooter({ text: 'Use /github stats to view your full statistics' })
+      .setTimestamp();
+
+    await interaction.editReply({ embeds: [embed] });
+
+  } catch (error) {
+    console.error('GitHub sync error:', error);
+
+    const embed = new EmbedBuilder()
+      .setColor(0xFF6B6B)
+      .setTitle('❌ Sync Failed')
+      .setDescription('Failed to sync your GitHub contributions. Please try again later.')
+      .addFields({
+        name: 'Error',
+        value: error instanceof Error ? error.message : 'Unknown error',
+        inline: false
+      })
+      .setTimestamp();
+
+    await interaction.editReply({ embeds: [embed] });
+  }
+}
 
 // ═══════════════════════════════════════════════════════════
 // COMMAND: /profile
@@ -1447,12 +1581,216 @@ async function handleSponsorCommand(interaction: any) {
 }
 
 // ═══════════════════════════════════════════════════════════
+// COMMAND: /analytics
+// ═══════════════════════════════════════════════════════════
+
+async function handleAnalyticsCommand(interaction: any) {
+  const subcommand = interaction.options.getSubcommand();
+
+  // Admin-only subcommands
+  if ((subcommand === 'detailed' || subcommand === 'commands') && !interaction.member?.permissions.has(PermissionFlagsBits.Administrator)) {
+    await interaction.reply({ content: '❌ This command is only available to administrators!', ephemeral: true });
+    return;
+  }
+
+  await interaction.deferReply({ ephemeral: subcommand === 'detailed' || subcommand === 'commands' });
+
+  try {
+    switch (subcommand) {
+      case 'server':
+        await handleAnalyticsServer(interaction);
+        break;
+      case 'growth':
+        await handleAnalyticsGrowth(interaction);
+        break;
+      case 'activity':
+        await handleAnalyticsActivity(interaction);
+        break;
+      case 'users':
+        await handleAnalyticsUsers(interaction);
+        break;
+      case 'detailed':
+        await handleAnalyticsDetailed(interaction);
+        break;
+      case 'commands':
+        await handleAnalyticsCommands(interaction);
+        break;
+    }
+  } catch (error) {
+    console.error('Analytics command error:', error);
+    await interaction.editReply({ content: '❌ Failed to fetch analytics data. Please try again later.' });
+  }
+}
+
+async function handleAnalyticsServer(interaction: any) {
+  const timeframe = interaction.options.getString('timeframe') || '24h';
+  const hours = timeframe === '24h' ? 24 : timeframe === '7d' ? 168 : 720;
+
+  const messageStats = await analyticsDb.getMessageStats(interaction.guildId, hours);
+  const voiceStats = await analyticsDb.getVoiceStats(interaction.guildId, hours);
+
+  const embed = new EmbedBuilder()
+    .setColor(0x5865F2)
+    .setTitle('📊 Server Analytics')
+    .setDescription(`Statistics for the last **${timeframe === '24h' ? '24 hours' : timeframe === '7d' ? '7 days' : '30 days'}**`)
+    .addFields(
+      { name: '💬 Total Messages', value: messageStats.totalMessages.toString(), inline: true },
+      { name: '🎙️ Voice Sessions', value: voiceStats.totalSessions.toString(), inline: true },
+      { name: '⏱️ Voice Time', value: `${Math.round(voiceStats.totalMinutes / 60)} hours`, inline: true }
+    )
+    .setFooter({ text: 'Use /analytics for more detailed insights' })
+    .setTimestamp();
+
+  await interaction.editReply({ embeds: [embed] });
+}
+
+async function handleAnalyticsGrowth(interaction: any) {
+  const days = interaction.options.getInteger('days') || 7;
+
+  const growth = await analyticsDb.getMemberGrowth(interaction.guildId, days);
+  const growthRate = growth.netGrowth >= 0 ? '📈' : '📉';
+
+  const embed = new EmbedBuilder()
+    .setColor(growth.netGrowth >= 0 ? 0x57F287 : 0xFF6B6B)
+    .setTitle('📈 Member Growth')
+    .setDescription(`Growth statistics for the last **${days} days**`)
+    .addFields(
+      { name: '👋 New Members', value: growth.joins.toString(), inline: true },
+      { name: '👋 Members Left', value: growth.leaves.toString(), inline: true },
+      { name: `${growthRate} Net Growth`, value: growth.netGrowth.toString(), inline: true }
+    )
+    .setFooter({ text: `${growth.netGrowth >= 0 ? 'Growing' : 'Declining'} community` })
+    .setTimestamp();
+
+  await interaction.editReply({ embeds: [embed] });
+}
+
+async function handleAnalyticsActivity(interaction: any) {
+  const days = interaction.options.getInteger('days') || 7;
+
+  const heatmap = await analyticsDb.getActivityHeatmap(interaction.guildId, days);
+
+  // Find peak hour
+  const peakHour = heatmap.reduce((max, curr) => curr.count > max.count ? curr : max, { hour: 0, count: 0 });
+
+  // Format heatmap for display
+  const heatmapDisplay = heatmap.length > 0
+    ? heatmap.map(h => `${h.hour.toString().padStart(2, '0')}:00 - ${'▓'.repeat(Math.min(Math.ceil(h.count / 10), 20))}`).join('\n')
+    : 'Not enough data yet';
+
+  const embed = new EmbedBuilder()
+    .setColor(0xFEE75C)
+    .setTitle('🔥 Activity Heatmap')
+    .setDescription(`Message activity by hour (last ${days} days)`)
+    .addFields(
+      { name: '📊 Peak Hour', value: `${peakHour.hour}:00 with ${peakHour.count} messages`, inline: false },
+      { name: '📈 Activity Chart', value: heatmapDisplay.substring(0, 1000) || 'No activity yet', inline: false }
+    )
+    .setFooter({ text: 'Each ▓ represents ~10 messages' })
+    .setTimestamp();
+
+  await interaction.editReply({ embeds: [embed] });
+}
+
+async function handleAnalyticsUsers(interaction: any) {
+  const timeframe = interaction.options.getString('timeframe') || '7d';
+  const hours = timeframe === '24h' ? 24 : timeframe === '7d' ? 168 : 720;
+
+  const messageStats = await analyticsDb.getMessageStats(interaction.guildId, hours);
+  const voiceStats = await analyticsDb.getVoiceStats(interaction.guildId, hours);
+
+  const topMessagers = messageStats.topUsers.slice(0, 5).map((u: any, i: number) =>
+    `${i + 1}. <@${u.user_id}> - ${u.count} messages`
+  ).join('\n') || 'No data yet';
+
+  const topVoice = voiceStats.topUsers.slice(0, 5).map((u: any, i: number) =>
+    `${i + 1}. <@${u.user_id}> - ${Math.round(u.total_minutes / 60)}h`
+  ).join('\n') || 'No data yet';
+
+  const embed = new EmbedBuilder()
+    .setColor(0xEB459E)
+    .setTitle('👥 Top Contributors')
+    .setDescription(`Most active users (last ${timeframe === '24h' ? '24 hours' : timeframe === '7d' ? '7 days' : '30 days'})`)
+    .addFields(
+      { name: '💬 Most Messages', value: topMessagers, inline: true },
+      { name: '🎙️ Most Voice Time', value: topVoice, inline: true }
+    )
+    .setFooter({ text: 'Thank you for being active!' })
+    .setTimestamp();
+
+  await interaction.editReply({ embeds: [embed] });
+}
+
+async function handleAnalyticsDetailed(interaction: any) {
+  const messageStats = await analyticsDb.getMessageStats(interaction.guildId, 720); // 30 days
+  const voiceStats = await analyticsDb.getVoiceStats(interaction.guildId, 720);
+  const commandStats = await analyticsDb.getCommandStats(interaction.guildId, 720);
+  const growth = await analyticsDb.getMemberGrowth(interaction.guildId, 30);
+
+  const topChannels = messageStats.messagesByChannel.slice(0, 5).map((c: any, i: number) =>
+    `${i + 1}. <#${c.channel_id}> - ${c.count} messages`
+  ).join('\n') || 'No data yet';
+
+  const embed = new EmbedBuilder()
+    .setColor(0x3498DB)
+    .setTitle('🔍 Detailed Server Insights')
+    .setDescription('Comprehensive statistics for the last 30 days')
+    .addFields(
+      { name: '💬 Messages', value: `${messageStats.totalMessages} total`, inline: true },
+      { name: '🎙️ Voice', value: `${Math.round(voiceStats.totalMinutes / 60)}h total`, inline: true },
+      { name: '⚙️ Commands', value: `${commandStats.totalCommands} used`, inline: true },
+      { name: '📈 Growth', value: `+${growth.joins} / -${growth.leaves} (${growth.netGrowth >= 0 ? '+' : ''}${growth.netGrowth})`, inline: true },
+      { name: '✅ Cmd Success', value: `${Math.round((commandStats.successfulCommands / commandStats.totalCommands) * 100)}%`, inline: true },
+      { name: '📅 Period', value: '30 days', inline: true },
+      { name: '🔥 Top Channels', value: topChannels, inline: false }
+    )
+    .setFooter({ text: 'Admin-only detailed analytics' })
+    .setTimestamp();
+
+  await interaction.editReply({ embeds: [embed] });
+}
+
+async function handleAnalyticsCommands(interaction: any) {
+  const timeframe = interaction.options.getString('timeframe') || '7d';
+  const hours = timeframe === '24h' ? 24 : timeframe === '7d' ? 168 : 720;
+
+  const commandStats = await analyticsDb.getCommandStats(interaction.guildId, hours);
+
+  const topCommands = commandStats.topCommands.slice(0, 10).map((c: any, i: number) =>
+    `${i + 1}. \`/${c.command_name}\` - ${c.count} uses`
+  ).join('\n') || 'No commands used yet';
+
+  const successRate = commandStats.totalCommands > 0
+    ? Math.round((commandStats.successfulCommands / commandStats.totalCommands) * 100)
+    : 0;
+
+  const embed = new EmbedBuilder()
+    .setColor(0x9B59B6)
+    .setTitle('⚙️ Command Usage Statistics')
+    .setDescription(`Command analytics (last ${timeframe === '24h' ? '24 hours' : timeframe === '7d' ? '7 days' : '30 days'})`)
+    .addFields(
+      { name: '📊 Total Commands', value: commandStats.totalCommands.toString(), inline: true },
+      { name: '✅ Successful', value: commandStats.successfulCommands.toString(), inline: true },
+      { name: '❌ Failed', value: commandStats.failedCommands.toString(), inline: true },
+      { name: '📈 Success Rate', value: `${successRate}%`, inline: true },
+      { name: '🔥 Most Used Commands', value: topCommands, inline: false }
+    )
+    .setFooter({ text: 'Admin-only command analytics' })
+    .setTimestamp();
+
+  await interaction.editReply({ embeds: [embed] });
+}
+
+// ═══════════════════════════════════════════════════════════
 // INTERACTION HANDLER
 // ═══════════════════════════════════════════════════════════
 
 client.on(Events.InteractionCreate, async (interaction) => {
   if (interaction.isChatInputCommand()) {
     console.log(`📞 Command: /${interaction.commandName} from ${interaction.user.tag}`);
+
+    const startTime = Date.now();
+    const subcommand = interaction.options.data.find(opt => opt.type === 1)?.name || null;
 
     try {
       switch (interaction.commandName) {
@@ -1479,6 +1817,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
         case 'sponsor':
           await handleSponsorCommand(interaction);
           break;
+        case 'analytics':
+          await handleAnalyticsCommand(interaction);
+          break;
         case 'profile':
           await handleProfileCommand(interaction);
           break;
@@ -1488,8 +1829,42 @@ client.on(Events.InteractionCreate, async (interaction) => {
         default:
           await interaction.reply({ content: '❓ Unknown command. Try `/help` to see all commands.', ephemeral: true });
       }
+
+      // Log successful command execution
+      const executionTime = Date.now() - startTime;
+      try {
+        await analyticsDb.logCommand(
+          interaction.user.id,
+          interaction.guildId || '',
+          interaction.commandName,
+          subcommand,
+          true,
+          null,
+          executionTime
+        );
+      } catch (error) {
+        console.error('Analytics logging error:', error);
+      }
+
     } catch (error) {
       console.error('Command error:', error);
+
+      // Log failed command execution
+      const executionTime = Date.now() - startTime;
+      try {
+        await analyticsDb.logCommand(
+          interaction.user.id,
+          interaction.guildId || '',
+          interaction.commandName,
+          subcommand,
+          false,
+          error instanceof Error ? error.message : String(error),
+          executionTime
+        );
+      } catch (logError) {
+        console.error('Analytics logging error:', logError);
+      }
+
       const errorMsg = '❌ An error occurred while executing the command!';
       if (interaction.replied || interaction.deferred) {
         await interaction.followUp({ content: errorMsg, ephemeral: true });
@@ -1672,6 +2047,43 @@ client.on(Events.InteractionCreate, async (interaction) => {
         });
       } else {
         await interaction.reply({ content: '✅ No PKM roles selected.', ephemeral: true });
+      }
+    }
+
+    else if (interaction.customId === 'select_platform_roles') {
+      const selectedValues = interaction.values;
+      const roleMap: any = {
+        'mac-dev': 'Mac Developer',
+        'windows-dev': 'Windows Developer',
+        'linux-dev': 'Linux Developer'
+      };
+
+      const member = interaction.member as any;
+      const rolesToAdd = [];
+
+      for (const value of selectedValues) {
+        const roleName = roleMap[value];
+        let role = interaction.guild?.roles.cache.find(r => r.name === roleName);
+
+        // Create role if it doesn't exist
+        if (!role) {
+          role = await interaction.guild?.roles.create({
+            name: roleName,
+            color: 0x3498DB  // Blue color for platform roles
+          });
+        }
+
+        if (role) rolesToAdd.push(role);
+      }
+
+      if (rolesToAdd.length > 0) {
+        await member.roles.add(rolesToAdd);
+        await interaction.reply({
+          content: `✅ You now have ${rolesToAdd.length} platform role(s):\n${rolesToAdd.map((r: any) => `• ${r.name}`).join('\n')}`,
+          ephemeral: true
+        });
+      } else {
+        await interaction.reply({ content: '✅ No platform roles selected.', ephemeral: true });
       }
     }
   }

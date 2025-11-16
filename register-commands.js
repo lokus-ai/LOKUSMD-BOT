@@ -133,6 +133,11 @@ const commands = [
             ]
           }
         ]
+      },
+      {
+        name: 'sync',
+        description: 'Manually sync your GitHub contributions',
+        type: ApplicationCommandOptionType.Subcommand
       }
     ]
   },
@@ -241,6 +246,106 @@ const commands = [
         description: 'User to assign/remove sponsor role',
         type: ApplicationCommandOptionType.User,
         required: true
+      }
+    ]
+  },
+  {
+    name: 'analytics',
+    description: 'View server analytics and insights',
+    options: [
+      {
+        name: 'server',
+        description: 'View general server statistics',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'timeframe',
+            description: 'Time period to analyze',
+            type: ApplicationCommandOptionType.String,
+            required: false,
+            choices: [
+              { name: 'Last 24 hours', value: '24h' },
+              { name: 'Last 7 days', value: '7d' },
+              { name: 'Last 30 days', value: '30d' }
+            ]
+          }
+        ]
+      },
+      {
+        name: 'growth',
+        description: 'View member growth trends',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'days',
+            description: 'Number of days to analyze',
+            type: ApplicationCommandOptionType.Integer,
+            required: false,
+            choices: [
+              { name: '7 days', value: 7 },
+              { name: '30 days', value: 30 },
+              { name: '90 days', value: 90 }
+            ]
+          }
+        ]
+      },
+      {
+        name: 'activity',
+        description: 'View activity heatmap and peak times',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'days',
+            description: 'Number of days to analyze',
+            type: ApplicationCommandOptionType.Integer,
+            required: false,
+            choices: [
+              { name: '7 days', value: 7 },
+              { name: '30 days', value: 30 }
+            ]
+          }
+        ]
+      },
+      {
+        name: 'users',
+        description: 'View top contributors',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'timeframe',
+            description: 'Time period to analyze',
+            type: ApplicationCommandOptionType.String,
+            required: false,
+            choices: [
+              { name: 'Last 24 hours', value: '24h' },
+              { name: 'Last 7 days', value: '7d' },
+              { name: 'Last 30 days', value: '30d' }
+            ]
+          }
+        ]
+      },
+      {
+        name: 'detailed',
+        description: 'View detailed server insights (Admins only)',
+        type: ApplicationCommandOptionType.Subcommand
+      },
+      {
+        name: 'commands',
+        description: 'View command usage statistics (Admins only)',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'timeframe',
+            description: 'Time period to analyze',
+            type: ApplicationCommandOptionType.String,
+            required: false,
+            choices: [
+              { name: 'Last 24 hours', value: '24h' },
+              { name: 'Last 7 days', value: '7d' },
+              { name: 'Last 30 days', value: '30d' }
+            ]
+          }
+        ]
       }
     ]
   }

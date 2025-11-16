@@ -288,6 +288,87 @@ class Database {
         )
       `);
 
+      // Analytics tables
+      await this.dbRun(`
+        CREATE TABLE IF NOT EXISTS analytics_messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id TEXT NOT NULL,
+          channel_id TEXT NOT NULL,
+          guild_id TEXT NOT NULL,
+          message_length INTEGER NOT NULL,
+          has_attachments BOOLEAN DEFAULT 0,
+          has_mentions BOOLEAN DEFAULT 0,
+          timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+
+      await this.dbRun(`
+        CREATE TABLE IF NOT EXISTS analytics_voice_sessions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id TEXT NOT NULL,
+          channel_id TEXT NOT NULL,
+          guild_id TEXT NOT NULL,
+          join_time DATETIME NOT NULL,
+          leave_time DATETIME,
+          duration_minutes INTEGER,
+          status TEXT DEFAULT 'active'
+        )
+      `);
+
+      await this.dbRun(`
+        CREATE TABLE IF NOT EXISTS analytics_commands (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id TEXT NOT NULL,
+          guild_id TEXT NOT NULL,
+          command_name TEXT NOT NULL,
+          subcommand TEXT,
+          success BOOLEAN DEFAULT 1,
+          error_message TEXT,
+          execution_time_ms INTEGER,
+          timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+
+      await this.dbRun(`
+        CREATE TABLE IF NOT EXISTS analytics_member_changes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id TEXT NOT NULL,
+          guild_id TEXT NOT NULL,
+          change_type TEXT NOT NULL,
+          username TEXT,
+          timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+
+      // Create indices for better query performance
+      await this.dbRun(`CREATE INDEX IF NOT EXISTS idx_analytics_messages_timestamp ON analytics_messages(timestamp)`);
+      await this.dbRun(`CREATE INDEX IF NOT EXISTS idx_analytics_messages_channel ON analytics_messages(channel_id)`);
+      await this.dbRun(`CREATE INDEX IF NOT EXISTS idx_analytics_messages_user ON analytics_messages(user_id)`);
+      await this.dbRun(`CREATE INDEX IF NOT EXISTS idx_analytics_voice_timestamp ON analytics_voice_sessions(join_time)`);
+      await this.dbRun(`CREATE INDEX IF NOT EXISTS idx_analytics_voice_user ON analytics_voice_sessions(user_id)`);
+      await this.dbRun(`CREATE INDEX IF NOT EXISTS idx_analytics_commands_timestamp ON analytics_commands(timestamp)`);
+      await this.dbRun(`CREATE INDEX IF NOT EXISTS idx_analytics_commands_name ON analytics_commands(command_name)`);
+      await this.dbRun(`CREATE INDEX IF NOT EXISTS idx_analytics_members_timestamp ON analytics_member_changes(timestamp)`);
+
+      // GitHub updates tracking table
+      await this.dbRun(`
+        CREATE TABLE IF NOT EXISTS github_updates (
+          id TEXT PRIMARY KEY,
+          event_type TEXT NOT NULL,
+          event_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT,
+          url TEXT,
+          author TEXT,
+          created_at DATETIME NOT NULL,
+          posted_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(event_type, event_id)
+        )
+      `);
+
+      await this.dbRun(`CREATE INDEX IF NOT EXISTS idx_github_updates_created ON github_updates(created_at)`);
+      await this.dbRun(`CREATE INDEX IF NOT EXISTS idx_github_updates_type ON github_updates(event_type)`);
+
       logger.info('Database initialized successfully');
     } catch (error) {
       logger.error('Database initialization failed:', error);
@@ -805,6 +886,182 @@ class Database {
       successfulChecks: upResults.length,
       failedChecks: results.length - upResults.length
     };
+  }
+
+  // Analytics methods
+  async logMessage(userId: string, channelId: string, guildId: string, messageLength: number, hasAttachments: boolean, hasMentions: boolean): Promise<void> {
+    await this.dbRun(
+      'INSERT INTO analytics_messages (user_id, channel_id, guild_id, message_length, has_attachments, has_mentions) VALUES (?, ?, ?, ?, ?, ?)',
+      [userId, channelId, guildId, messageLength, hasAttachments ? 1 : 0, hasMentions ? 1 : 0]
+    );
+  }
+
+  async logVoiceJoin(userId: string, channelId: string, guildId: string): Promise<void> {
+    await this.dbRun(
+      'INSERT INTO analytics_voice_sessions (user_id, channel_id, guild_id, join_time, status) VALUES (?, ?, ?, CURRENT_TIMESTAMP, "active")',
+      [userId, channelId, guildId]
+    );
+  }
+
+  async logVoiceLeave(userId: string, channelId: string, guildId: string): Promise<void> {
+    // Find the most recent active session and close it
+    const session = await this.dbGet(
+      'SELECT id, join_time FROM analytics_voice_sessions WHERE user_id = ? AND channel_id = ? AND guild_id = ? AND status = "active" ORDER BY join_time DESC LIMIT 1',
+      [userId, channelId, guildId]
+    );
+
+    if (session) {
+      const joinTime = new Date(session.join_time).getTime();
+      const leaveTime = Date.now();
+      const durationMinutes = Math.round((leaveTime - joinTime) / 60000);
+
+      await this.dbRun(
+        'UPDATE analytics_voice_sessions SET leave_time = CURRENT_TIMESTAMP, duration_minutes = ?, status = "completed" WHERE id = ?',
+        [durationMinutes, session.id]
+      );
+    }
+  }
+
+  async logCommand(userId: string, guildId: string, commandName: string, subcommand: string | null, success: boolean, errorMessage: string | null, executionTimeMs: number): Promise<void> {
+    await this.dbRun(
+      'INSERT INTO analytics_commands (user_id, guild_id, command_name, subcommand, success, error_message, execution_time_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [userId, guildId, commandName, subcommand, success ? 1 : 0, errorMessage, executionTimeMs]
+    );
+  }
+
+  async logMemberChange(userId: string, guildId: string, changeType: 'join' | 'leave', username: string): Promise<void> {
+    await this.dbRun(
+      'INSERT INTO analytics_member_changes (user_id, guild_id, change_type, username) VALUES (?, ?, ?, ?)',
+      [userId, guildId, changeType, username]
+    );
+  }
+
+  // Analytics query methods
+  async getMessageStats(guildId: string, hours: number): Promise<any> {
+    const since = new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+
+    const totalMessages = await this.dbGet(
+      'SELECT COUNT(*) as count FROM analytics_messages WHERE guild_id = ? AND timestamp >= ?',
+      [guildId, since]
+    );
+
+    const messagesByChannel = await this.dbAll(
+      'SELECT channel_id, COUNT(*) as count FROM analytics_messages WHERE guild_id = ? AND timestamp >= ? GROUP BY channel_id ORDER BY count DESC LIMIT 10',
+      [guildId, since]
+    );
+
+    const topUsers = await this.dbAll(
+      'SELECT user_id, COUNT(*) as count FROM analytics_messages WHERE guild_id = ? AND timestamp >= ? GROUP BY user_id ORDER BY count DESC LIMIT 10',
+      [guildId, since]
+    );
+
+    return {
+      totalMessages: totalMessages.count,
+      messagesByChannel,
+      topUsers
+    };
+  }
+
+  async getVoiceStats(guildId: string, hours: number): Promise<any> {
+    const since = new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+
+    const totalSessions = await this.dbGet(
+      'SELECT COUNT(*) as count, SUM(duration_minutes) as total_minutes FROM analytics_voice_sessions WHERE guild_id = ? AND join_time >= ?',
+      [guildId, since]
+    );
+
+    const topUsers = await this.dbAll(
+      'SELECT user_id, SUM(duration_minutes) as total_minutes FROM analytics_voice_sessions WHERE guild_id = ? AND join_time >= ? AND status = "completed" GROUP BY user_id ORDER BY total_minutes DESC LIMIT 10',
+      [guildId, since]
+    );
+
+    return {
+      totalSessions: totalSessions.count,
+      totalMinutes: totalSessions.total_minutes || 0,
+      topUsers
+    };
+  }
+
+  async getCommandStats(guildId: string, hours: number): Promise<any> {
+    const since = new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+
+    const totalCommands = await this.dbGet(
+      'SELECT COUNT(*) as total, SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) as successful FROM analytics_commands WHERE guild_id = ? AND timestamp >= ?',
+      [guildId, since]
+    );
+
+    const topCommands = await this.dbAll(
+      'SELECT command_name, COUNT(*) as count FROM analytics_commands WHERE guild_id = ? AND timestamp >= ? GROUP BY command_name ORDER BY count DESC LIMIT 10',
+      [guildId, since]
+    );
+
+    return {
+      totalCommands: totalCommands.total,
+      successfulCommands: totalCommands.successful,
+      failedCommands: totalCommands.total - totalCommands.successful,
+      topCommands
+    };
+  }
+
+  async getMemberGrowth(guildId: string, days: number): Promise<any> {
+    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+
+    const joins = await this.dbGet(
+      'SELECT COUNT(*) as count FROM analytics_member_changes WHERE guild_id = ? AND change_type = "join" AND timestamp >= ?',
+      [guildId, since]
+    );
+
+    const leaves = await this.dbGet(
+      'SELECT COUNT(*) as count FROM analytics_member_changes WHERE guild_id = ? AND change_type = "leave" AND timestamp >= ?',
+      [guildId, since]
+    );
+
+    return {
+      joins: joins.count,
+      leaves: leaves.count,
+      netGrowth: joins.count - leaves.count
+    };
+  }
+
+  async getActivityHeatmap(guildId: string, days: number): Promise<any[]> {
+    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+
+    // Get message counts grouped by hour of day
+    const heatmap = await this.dbAll(`
+      SELECT
+        CAST(strftime('%H', timestamp) AS INTEGER) as hour,
+        COUNT(*) as count
+      FROM analytics_messages
+      WHERE guild_id = ? AND timestamp >= ?
+      GROUP BY hour
+      ORDER BY hour
+    `, [guildId, since]);
+
+    return heatmap;
+  }
+
+  // GitHub updates methods
+  async hasGitHubUpdate(eventType: string, eventId: string): Promise<boolean> {
+    const result = await this.dbGet(
+      'SELECT id FROM github_updates WHERE event_type = ? AND event_id = ?',
+      [eventType, eventId]
+    );
+    return !!result;
+  }
+
+  async logGitHubUpdate(eventType: string, eventId: string, title: string, description: string, url: string, author: string, createdAt: string): Promise<void> {
+    const id = `${eventType}-${eventId}`;
+    await this.dbRun(
+      'INSERT OR IGNORE INTO github_updates (id, event_type, event_id, title, description, url, author, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [id, eventType, eventId, title, description, url, author, createdAt]
+    );
+  }
+
+  async getRecentGitHubUpdates(limit: number = 50): Promise<any[]> {
+    return await this.dbAll(
+      'SELECT * FROM github_updates ORDER BY created_at DESC LIMIT ?',
+      [limit]
+    );
   }
 
   close(): void {
