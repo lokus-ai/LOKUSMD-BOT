@@ -1,0 +1,100 @@
+========================================
+REQUIRED DEPENDENCIES FOR DATABASE UPGRADE
+========================================
+
+Install these packages using npm:
+
+npm install pg @types/pg ioredis @types/ioredis
+
+OR using yarn:
+
+yarn add pg @types/pg ioredis @types/ioredis
+
+========================================
+PACKAGE DETAILS
+========================================
+
+1. pg (v8.11.3 or higher)
+   - PostgreSQL client for Node.js
+   - Provides connection pooling and prepared statements
+   - Official PostgreSQL driver
+
+2. @types/pg
+   - TypeScript type definitions for pg
+   - Required for TypeScript development
+
+3. ioredis (v5.3.2 or higher)
+   - Redis client for Node.js
+   - High performance and feature-rich
+   - Supports clustering, pub/sub, and Lua scripts
+
+4. @types/ioredis
+   - TypeScript type definitions for ioredis
+   - Required for TypeScript development
+
+========================================
+OPTIONAL BUT RECOMMENDED
+========================================
+
+For advanced features and better development experience:
+
+npm install @types/node
+
+If using TypeORM (optional ORM):
+npm install typeorm reflect-metadata
+
+========================================
+VERIFICATION
+========================================
+
+After installation, verify packages are installed:
+
+npm list pg ioredis
+
+Or check package.json dependencies section.
+
+========================================
+DATABASE SETUP REQUIREMENTS
+========================================
+
+Before running the bot, ensure you have:
+
+1. PostgreSQL Server (v14 or higher)
+   - Download from: https://www.postgresql.org/download/
+   - Or use Docker: docker run --name lokusmd-postgres -e POSTGRES_PASSWORD=yourpassword -p 5432:5432 -d postgres:14
+
+2. Redis Server (v6.2 or higher)
+   - Download from: https://redis.io/download
+   - Or use Docker: docker run --name lokusmd-redis -p 6379:6379 -d redis:latest
+
+3. Database Creation:
+   psql -U postgres
+   CREATE DATABASE lokusmd_bot;
+   \q
+
+4. Schema Initialization:
+   psql -U postgres -d lokusmd_bot -f src/database/schema.sql
+
+5. Environment Configuration:
+   Copy .env.example to .env and update database credentials
+
+========================================
+MIGRATION INSTRUCTIONS
+========================================
+
+To migrate from SQLite to PostgreSQL:
+
+1. Ensure old SQLite database exists at path specified in DATABASE_PATH
+2. Configure PostgreSQL connection in .env file
+3. Run migration script:
+   npm run migrate
+   OR
+   npx tsx src/database/migrate.ts
+
+4. Verify migration by checking PostgreSQL tables:
+   psql -U postgres -d lokusmd_bot
+   \dt
+   SELECT COUNT(*) FROM users;
+   SELECT COUNT(*) FROM tickets;
+
+========================================

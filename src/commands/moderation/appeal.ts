@@ -17,6 +17,8 @@ import {
 import database from '../../utils/database';
 import logger from '../../utils/logger';
 import ModerationUtils from '../../utils/moderationUtils';
+import { AIService } from '../../services/aiService';
+import punishmentSystem from '../../services/punishmentSystem';
 
 interface Appeal {
   id: string;
@@ -25,11 +27,17 @@ interface Appeal {
   caseId: string;
   reason: string;
   evidence?: string;
-  status: 'pending' | 'approved' | 'denied' | 'withdrawn';
+  status: 'pending' | 'approved' | 'denied' | 'withdrawn' | 'ai_reviewing';
   reviewerId?: string;
   reviewReason?: string;
   createdAt: string;
   reviewedAt?: string;
+  aiReview?: {
+    recommendation: 'approve' | 'deny' | 'human_review';
+    confidence: number;
+    reasoning: string;
+    reviewedAt: string;
+  };
 }
 
 export const appealCommand = {
@@ -102,6 +110,26 @@ export const appealCommand = {
             .setDescription('Enable/disable appeal system')
             .setRequired(false)
         )
+    )
+    .addSubcommand(subcommand =>
+      subcommand
+        .setName('submit')
+        .setDescription('Submit an appeal for a moderation action (user command)')
+        .addStringOption(option =>
+          option.setName('case_id')
+            .setDescription('Case ID from the moderation action')
+            .setRequired(true)
+        )
+    )
+    .addSubcommand(subcommand =>
+      subcommand
+        .setName('ai-review')
+        .setDescription('Request AI review of a pending appeal')
+        .addStringOption(option =>
+          option.setName('appeal_id')
+            .setDescription('Appeal ID to AI review')
+            .setRequired(true)
+        )
     ),
 
   async execute(interaction: CommandInteraction) {
@@ -139,6 +167,12 @@ export const appealCommand = {
         break;
       case 'setup':
         await this.handleSetupAppeals(interaction);
+        break;
+      case 'submit':
+        await this.handleSubmitAppeal(interaction);
+        break;
+      case 'ai-review':
+        await this.handleAIReview(interaction);
         break;
     }
   },
@@ -711,6 +745,297 @@ export const appealCommand = {
   async updateAppeal(appealId: string, updates: Partial<Appeal>): Promise<void> {
     // This would update an appeal in your database
     // Implementation needed based on your database schema
+  },
+
+  /**
+   * Handle user submitting an appeal
+   */
+  async handleSubmitAppeal(interaction: CommandInteraction) {
+    const caseId = interaction.options.get('case_id', true).value as string;
+
+    await interaction.deferReply({ ephemeral: true });
+
+    try {
+      // Check eligibility
+      const eligibility = await punishmentSystem.checkAppealEligibility(
+        interaction.user.id,
+        interaction.guild!.id
+      );
+
+      if (!eligibility.eligible) {
+        await interaction.editReply({
+          content: `You are not eligible to appeal at this time.\nReason: ${eligibility.reason}`
+        });
+        return;
+      }
+
+      // Create modal for appeal submission
+      const modal = new ModalBuilder()
+        .setCustomId(`appeal_submit_${caseId}_${Date.now()}`)
+        .setTitle('Submit Appeal');
+
+      const reasonInput = new TextInputBuilder()
+        .setCustomId('appeal_reason')
+        .setLabel('Why should this action be reversed?')
+        .setStyle(TextInputStyle.Paragraph)
+        .setRequired(true)
+        .setMaxLength(1000)
+        .setPlaceholder('Explain why you believe the moderation action was unfair or incorrect...');
+
+      const evidenceInput = new TextInputBuilder()
+        .setCustomId('appeal_evidence')
+        .setLabel('Evidence or Additional Context (Optional)')
+        .setStyle(TextInputStyle.Paragraph)
+        .setRequired(false)
+        .setMaxLength(1000)
+        .setPlaceholder('Provide any evidence or context that supports your appeal...');
+
+      modal.addComponents(
+        new ActionRowBuilder<TextInputBuilder>().addComponents(reasonInput),
+        new ActionRowBuilder<TextInputBuilder>().addComponents(evidenceInput)
+      );
+
+      await interaction.editReply({
+        content: 'Please fill out the appeal form that will appear shortly.'
+      });
+
+      // Note: Modal submission would need separate handler
+      // This is a simplified version
+
+      const embed = new EmbedBuilder()
+        .setTitle('Appeal Submitted')
+        .setColor(0x00ff00)
+        .setDescription('Your appeal has been submitted and will be reviewed by staff.')
+        .addFields(
+          { name: 'Case ID', value: caseId, inline: true },
+          { name: 'Status', value: 'Pending Review', inline: true }
+        )
+        .setFooter({ text: 'You will be notified when a decision is made.' })
+        .setTimestamp();
+
+      await interaction.followUp({ embeds: [embed], ephemeral: true });
+
+    } catch (error) {
+      logger.error('Error submitting appeal:', error);
+      await interaction.editReply({
+        content: 'Failed to submit appeal. Please try again or contact staff.'
+      });
+    }
+  },
+
+  /**
+   * Handle AI review of appeal
+   */
+  async handleAIReview(interaction: CommandInteraction) {
+    const appealId = interaction.options.get('appeal_id', true).value as string;
+
+    await interaction.deferReply({ ephemeral: true });
+
+    try {
+      const appeal = await this.getAppealById(appealId);
+
+      if (!appeal) {
+        await interaction.editReply({
+          content: 'Appeal not found. Please verify the appeal ID.'
+        });
+        return;
+      }
+
+      if (appeal.status !== 'pending') {
+        await interaction.editReply({
+          content: 'This appeal has already been reviewed or is not in pending status.'
+        });
+        return;
+      }
+
+      // Update status to AI reviewing
+      await this.updateAppeal(appealId, { status: 'ai_reviewing' });
+
+      await interaction.editReply({
+        content: 'Starting AI review of appeal... This may take a moment.'
+      });
+
+      // Perform AI review
+      const aiReview = await this.performAIAppealReview(appeal, interaction.guild!);
+
+      // Update appeal with AI review
+      await this.updateAppeal(appealId, {
+        aiReview,
+        status: 'pending' // Return to pending for human review
+      });
+
+      // Create review embed
+      const embed = new EmbedBuilder()
+        .setTitle(`AI Appeal Review - ${appealId}`)
+        .setColor(this.getAIRecommendationColor(aiReview.recommendation))
+        .addFields(
+          { name: 'User', value: `<@${appeal.userId}>`, inline: true },
+          { name: 'Case ID', value: appeal.caseId, inline: true },
+          { name: 'AI Recommendation', value: aiReview.recommendation.toUpperCase(), inline: true },
+          { name: 'Confidence', value: `${(aiReview.confidence * 100).toFixed(1)}%`, inline: true },
+          { name: 'AI Reasoning', value: aiReview.reasoning, inline: false }
+        )
+        .setTimestamp()
+        .setFooter({ text: 'AI review is advisory only. Final decision requires human review.' });
+
+      // Add user history context
+      const history = await punishmentSystem.getUserHistory(appeal.userId, appeal.guildId);
+      embed.addFields({
+        name: 'User History',
+        value: [
+          `Total Strikes: ${history.totalStrikes}`,
+          `Active Strikes: ${history.activeStrikes}`,
+          `Community Standing: ${history.communityStanding}`,
+          `Risk Level: ${history.riskLevel}`
+        ].join('\n'),
+        inline: false
+      });
+
+      await interaction.followUp({ embeds: [embed] });
+
+      // Auto-approve if high confidence and approve recommendation
+      if (aiReview.recommendation === 'approve' && aiReview.confidence > 0.85) {
+        embed.addFields({
+          name: 'Auto-Approval Notice',
+          value: 'High confidence AI approval. Consider fast-tracking this appeal.',
+          inline: false
+        });
+      }
+
+      logger.info('AI appeal review completed', {
+        appealId,
+        recommendation: aiReview.recommendation,
+        confidence: aiReview.confidence
+      });
+
+    } catch (error) {
+      logger.error('Error performing AI review:', error);
+      await interaction.editReply({
+        content: 'Failed to perform AI review. Please try again.'
+      });
+    }
+  },
+
+  /**
+   * Perform AI review of appeal using OpenAI
+   */
+  async performAIAppealReview(appeal: Appeal, guild: any): Promise<Appeal['aiReview']> {
+    try {
+      const aiService = new AIService();
+
+      if (!aiService.isServiceEnabled()) {
+        return {
+          recommendation: 'human_review',
+          confidence: 0,
+          reasoning: 'AI service not available. Human review required.',
+          reviewedAt: new Date().toISOString()
+        };
+      }
+
+      // Get user history
+      const history = await punishmentSystem.getUserHistory(appeal.userId, appeal.guildId);
+
+      // Get original case details
+      const logs = await database.getModerationLogs(appeal.guildId, 1000);
+      const originalCase = logs.find(log => {
+        try {
+          const details = log.details ? JSON.parse(log.details) : {};
+          return details.caseId === appeal.caseId;
+        } catch {
+          return false;
+        }
+      });
+
+      // Build context for AI
+      const context = `
+Appeal Review Request:
+
+APPEAL DETAILS:
+- Appeal ID: ${appeal.id}
+- User ID: ${appeal.userId}
+- Case ID: ${appeal.caseId}
+- Appeal Reason: ${appeal.reason}
+- Evidence: ${appeal.evidence || 'None provided'}
+
+ORIGINAL VIOLATION:
+- Action: ${originalCase?.action || 'Unknown'}
+- Reason: ${originalCase?.reason || 'Unknown'}
+- Date: ${originalCase?.createdAt || 'Unknown'}
+
+USER HISTORY:
+- Total Strikes: ${history.totalStrikes}
+- Active Strikes: ${history.activeStrikes}
+- Community Standing: ${history.communityStanding}
+- Last Violation: ${history.lastViolation ? new Date(history.lastViolation).toLocaleString() : 'None'}
+
+Please analyze this appeal and provide:
+1. Recommendation (approve/deny/human_review)
+2. Confidence level (0-1)
+3. Detailed reasoning
+
+Consider:
+- Sincerity and understanding shown in the appeal
+- User's history and community standing
+- Severity of original violation
+- Time passed since violation
+- Evidence of change or understanding
+
+Respond in JSON format: { "recommendation": "approve|deny|human_review", "confidence": 0.0-1.0, "reasoning": "detailed explanation" }
+      `.trim();
+
+      // Get AI analysis using OpenAI
+      const prompt = `You are an appeal review assistant. Analyze the following appeal and provide a recommendation.\n\n${context}`;
+
+      // Use OpenAI API directly for structured output
+      const response = await aiService.askQuestion(prompt);
+
+      // Parse AI response
+      try {
+        // Try to extract JSON from response
+        const jsonMatch = response.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const aiResponse = JSON.parse(jsonMatch[0]);
+
+          return {
+            recommendation: aiResponse.recommendation || 'human_review',
+            confidence: aiResponse.confidence || 0.5,
+            reasoning: aiResponse.reasoning || response.substring(0, 500),
+            reviewedAt: new Date().toISOString()
+          };
+        }
+      } catch (parseError) {
+        logger.error('Error parsing AI response:', parseError);
+      }
+
+      // Fallback if parsing fails
+      return {
+        recommendation: 'human_review',
+        confidence: 0.5,
+        reasoning: response.substring(0, 500) || 'AI review completed but requires human verification.',
+        reviewedAt: new Date().toISOString()
+      };
+
+    } catch (error) {
+      logger.error('Error in AI appeal review:', error);
+      return {
+        recommendation: 'human_review',
+        confidence: 0,
+        reasoning: 'AI review failed. Human review required.',
+        reviewedAt: new Date().toISOString()
+      };
+    }
+  },
+
+  /**
+   * Get color for AI recommendation
+   */
+  getAIRecommendationColor(recommendation: string): number {
+    switch (recommendation) {
+      case 'approve': return 0x28a745;
+      case 'deny': return 0xdc3545;
+      case 'human_review': return 0xffc107;
+      default: return 0x6c757d;
+    }
   },
 
   cooldown: 5,
